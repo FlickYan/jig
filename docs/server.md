@@ -1150,11 +1150,16 @@ streamed reply counting until it ends); `tenants` sets them per tenant, `tenantD
 the same fields at the top of `limits` hold for all tenants together, where `concurrent` is the most the
 gateway sends upstream at once. Any left out is no limit. A request over a limit waits for its turn in a
 queue that serves the tenants in turn, a request of each, so a tenant with a thousand requests waiting
-delays another tenant's request by one slot at most; or, when there was room for more and the gateway had
-asked for several of the tenant's slots at once (16 at most, see "What the gateway itself takes"), by
-those it had already asked for when the other's request came, which matters when they were the last of
-the room. After `maxWaitMs` (30 seconds by default) it gets 429 with `retry-after`, and jig's SDK waits
-that long and tries again, twice at most.
+delays another tenant's request by one slot at most. While there is room the gateway asks for several of
+a tenant's slots at once (16 at most, see "What the gateway itself takes"), and of those it keeps back
+the ones that another tenant's requests, come meanwhile, would have had in their turns: every other one,
+while the other has requests waiting. With room left for those requests too the slots are the first
+tenant's after all, one question to the state later, and with none they are given up to them. That is
+so of the requests of all tenants in flight (`concurrent` at the top of `limits`). Of the rate for all
+tenants (`requestsPerMinute` there) the requests already asked for keep what they took, as a token can't
+be given back: the other's request then waits for the next one, 60/`requestsPerMinute` seconds, and has
+it before any more of the first tenant's. After `maxWaitMs` (30 seconds by default) a waiting request gets 429 with
+`retry-after`, and jig's SDK waits that long and tries again, twice at most.
 
 **Quotas.** `dailyUsd` and `monthlyUsd`, in `tenantDefaults` or a tenant's own entry in `tenants` (not at
 the top of `limits`, and above 0 where given), are the most a tenant may spend in a UTC day and in a UTC
@@ -1397,10 +1402,37 @@ however much room the limits left: with calls arriving faster than that, every c
 and the asking again that each arrival and each reply's end set off cost CPU besides. Now a round asks for
 a request of each tenant at once, in the order of the turns, and for twice as many as the last (16 of a
 tenant at most) once a round has let through all it asked for, back to one at the first that must wait;
-Redis answers in the order it is asked, so the slots go to the same requests as before, but for a request
-of another tenant that comes while a round is with Redis: the slots that round asked for are the first
-tenant's, where before only one was, and the next is the other's. The gain is there while every request
-of a round is let through: with any tenant waiting at a limit the rounds are of one request of each tenant,
+Redis answers in the order it is asked, so the slots go to the same requests as before, but for the
+requests of another tenant that come while a round is with Redis: that round's slots were all let to the
+first tenant, where one at a time only one would have been before the other's turn. So of a round's slots
+the gateway keeps back those that such requests would have had in their turns (of 16, with one other
+tenant, 8 at most), and the next round asks for those requests: each that finds no room for all tenants
+has a slot given up for it (the give-back and the request sent together, so only another gateway's
+request, or the tenant's own limit, can come between; the first tenant asks again after the other's
+turn); while they are all let through and the other tenant has more waiting than a round asks for, the
+slots stay kept back for those; and otherwise they go on to the first tenant's requests, a round trip
+later than they would have.
+
+Against the queue as it was when it asked for one slot at a time, with a
+state that answers after 2 ms, 127 calls in flight allowed in all and 300 requests of one tenant, none
+ending: another tenant's request that comes while the round that takes the last 16 slots is on its way
+was left waiting for a reply's end by the rounds as they first were, and is now let through 7 ms after
+it came (two round trips and the give-back), the first tenant holding 126; five such requests are all
+let through, the first tenant holding 122; of 20 that come when the first tenant holds 95, 16 are, and
+of 40 that come when it holds 63, 32, the first tenant holding 111 and 95: in each case what the queue
+of one question at a time lets each hold (before this, 8 and 24 of the other's, the first tenant
+holding 119 and 103). Over 300 such cases drawn at random with one other tenant, each tenant ends
+within one slot of what that queue lets it hold (before: up to 8 off); with two other tenants that come
+in the same round trip, 245 of 300 end the same and the rest within 3 slots, since a slot kept back
+for a tenant that had no need of it goes back to the first tenant, not to the third. What it costs is
+the round trip that a request waits whose slot is kept back while there is room, which only happens
+with several tenants: on the second load with four tenants and one gateway, three runs before and three
+after, turn about, the wait for a slot went from 2.9, 2.7 and 2.3 ms a call to 3.3, 3.4 and 3.1 ms, with
+1,664, 1,815 and 1,997 calls a second before and 1,804, 1,731 and 1,847 after, and 0.72, 0.66 and
+0.61 ms of CPU a call before and 0.67, 0.71 and 0.66 after; with one tenant nothing is kept back, and
+nothing moved (1,831, 1,877 and 1,870 calls a second before, 1,910, 1,686 and 1,819 after).
+
+The gain of asking for a round's slots at once is there while every request of a round is let through: with any tenant waiting at a limit the rounds are of one request of each tenant,
 as before, and what follows is the best case, one tenant and no cap reached. In an outage of Redis with
 `onStateError: "open"` every request of a round is a question that fails, so
 `jig_gateway_state_errors_total` grows faster than it did. On the second load with one tenant and one
@@ -1409,6 +1441,52 @@ a second became 1,607, 1,698 and 1,542; the wait for a slot 23, 21 and 23 ms a c
 and 3.1 ms; the gateway's CPU 1.02, 0.98 and 1.04 ms a call became 0.70, 0.72 and 0.73 ms. On the first
 load with one tenant, where calls come at half of what a gateway carries, the wait went from 2.6, 2.5 and
 1.9 ms a call to 1.3, 1.4 and 1.2 ms, and nothing else moved beyond what one run differs from the next.
+
+Under failure. `CHAOS=1 node bench/gateway-load.ts` runs the first load through two gateways on a Redis of
+its own (it starts `redis-server`, with nothing on disk; `JIG_TEST_REDIS_URL` is not used), the caps
+under what the clients ask for (24 in all and 9 a tenant, for 32 clients) so that calls wait for slots
+throughout, and `leaseMs` at 6 seconds. In turn it kills one gateway (SIGKILL) with replies in flight and
+starts it again, stops Redis (SIGSTOP) for 3 seconds, longer than a command waits, and lets it go on, and
+kills Redis and starts it again, empty. The clients do as jig does: a request that meets no gateway, or
+a 503, is sent again twice at most, after the reply's `retry-after`, to the other gateway as a Service
+would have it, and a reply that breaks off is asked for again, three times in all. It checks what this
+manual says must hold, and ends with status 1 otherwise:
+
+- A call is answered whole and byte for byte, or fails in its client's sight. A gateway that dies
+  mid-reply never sends the end of its chunked reply, so the client has a connection that broke, not a
+  short reply that ended; none of what ended as a whole reply differed from what the provider sent.
+- Redis has of each task's and tenant's spending no less than the replies that ended whole at their
+  clients while their gateway had its Redis, and no more than the provider sent whole. The replies a
+  killed gateway was passing on are not counted by anyone, and broke off at their clients; what Redis
+  had counted is gone with a Redis that restarts without a disk (below, under Deploying), and is counted
+  from nothing after.
+- The provider never holds more calls than the caps, but where they are documented to open: with
+  `open`, each replica's own caps beside those of Redis while it can't be reached; and after a Redis
+  that came back empty, the calls that were in flight then, which it no longer knows of, beside a cap's
+  worth of new ones, until they end (twice the caps at most, for as long as a reply lasts).
+- The killed gateway's slots are free within `leaseMs` of its death, a slot that a stall left taken
+  within `leaseMs` of its end, and when the calls are over no slot is taken in Redis, no gateway has a
+  call in flight or waiting, bursts of twice the caps reach exactly the caps, and no gateway has ended
+  but the one that was killed.
+
+Twenty-four runs with `closed` and twelve with `open` (`ON_STATE_ERROR=open`), on the 4 cores above: all
+of it held, and no call was given up after jig's tries (993 to 1,185 calls a run). The gateway's death
+broke off 8 to 16 replies and left 6 to 15 requests without a gateway for the 105 to 170 ms until the
+new one listened; the 8 to 16 slots it held (of the 24) were free 5.88 to 5.98 seconds after it died,
+the leases running from each call's admission, and until then the other gateway had the rest of the
+room, the provider holding 24 calls and 9 of a tenant at most. Through the stall each gateway's
+commands failed after 2 seconds; with `closed` 27 to 51 requests were answered 503 and went through on
+a later try, the caps held, and each gateway gave back 10 to 22 slots late, none left to expire. Redis
+ran what it had been sent once it went on: in the eighteen runs that looked for it, none of the replies
+that ended meanwhile (91 to 96 a run with `closed`, 121 to 128 with `open`) was missing from its
+counts, so "goes uncounted" above is what an outage can cost, and a stall that ends costs less. With
+`open` the provider held up to 32 calls at once through the stall (all the clients there were) and 13
+of a tenant. After Redis's restart, which took 12 to 25 ms, the provider held up to 32 calls and 13 of a
+tenant for the quarter second the forgotten ones lasted, and Redis then counted every reply that ended
+whole once the gateways had it back. What the runs did find was in the queue's change above, as first
+written: a request asked for again under the id of a slot kept back was answered that it had the slot,
+so two calls went on one, one call over the cap, in one run of fifteen and with no failure needed for
+it; a slot kept back now has an id that no waiting request asks under.
 
 ## Several regions
 
