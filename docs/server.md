@@ -438,10 +438,16 @@ A run's events are stored and announced (`NOTIFY jig_events`), so a stream
 through any replica gets them as they come; a cancel through a replica that doesn't run the task marks it
 and announces it (`jig_cancel`), and the one that runs it stops it, or finds the mark when it renews its
 leases. While a replica's connection that hears these is lost, its streams read the database every second,
-and it connects again. Each connection asks the server to end a transaction left idle for over a minute
-(`idle_in_transaction_session_timeout`), so a replica that freezes or is cut off while it holds a tenant's
-lock on its new tasks (a create is several statements under it) holds up that tenant's creates through the
-others for that long at most, not until the server's TCP keepalive notices. A
+and it connects again. A create is sent the same way as a claim: the tenant's lock on its new tasks, the
+look for its `Idempotency-Key`, the counts of its caps and the insert go to the database together, and it
+commits without waiting for the replica, so a replica that is busy, or frozen, in the middle of a create
+holds up no other's creates for that tenant, and the database gives up on a create that waits too long
+before its replica does. A create that was sent is made though its replica died before answering: the
+client that had no answer posts again, with its `Idempotency-Key` if it wants one task. The transactions
+still made a statement at a time (a tenant's API keys replaced, a task purged) are ended by the server once
+left idle for over a minute (`idle_in_transaction_session_timeout`, which each connection asks for), so a
+replica that freezes or is cut off in one holds its locks that long at most, not until the server's TCP
+keepalive notices. A
 replica that crashes leaves its runs going until another ends its tasks as `error`, once their leases run
 out, and stops their Jobs or containers (above); the others go on. A database that all of them lose for
 longer than a lease ends none of their tasks: once it is back, each waits a round of renewals before it
@@ -1598,12 +1604,16 @@ columns against each other, not as the most a machine does), the medians of thre
 
 | | 1 replica | 2 replicas | 3 replicas |
 |---|---|---|---|
-| one tenant: tasks made a second (p99) | 577 (103 ms) | 553 (101 ms) | 377 (129 ms) |
-| one tenant: tasks run to their end a second | 316 | 317 | 355 |
-| 8 tenants: tasks made a second (p99) | 1,417 (76 ms) | 1,033 (75 ms) | 933 (91 ms) |
-| 8 tenants: tasks run to their end a second | 444 | 405 | 423 |
-| 8 tenants: events stored a second | 8,900 | 8,100 | 8,500 |
-| 8 tenants: each replica's CPU, of one core | 61% | 39% | 30% |
+| one tenant: tasks made a second (p99) | 689 (101 ms) | 490 (117 ms) | 414 (122 ms) |
+| one tenant: tasks run to their end a second | 303 | 278 | 298 |
+| 8 tenants: tasks made a second (p99) | 1,123 (65 ms) | 973 (95 ms) | 868 (97 ms) |
+| 8 tenants: tasks run to their end a second | 306 | 331 | 329 |
+| 8 tenants: events stored a second | 6,100 | 6,600 | 6,600 |
+| 8 tenants: each replica's CPU, of one core | 47% | 34% | 26% |
+
+(These six rows were measured beside other work on that machine, unlike the table above: with nothing
+else at work the runs ended 405 to 444 tasks a second with 8 tenants, before a create was sent as one
+batch, which is told below.)
 
 In every run each task succeeded, was started once, by one replica, and has its 20 events and one row in
 the usage ledger; the followed streams had each event once, in order, then `done`; and by the runners' own
@@ -1618,15 +1628,21 @@ the rate hangs on is in the database they share, where `pg_stat_activity`, read 
 of 3 replicas and 8 tenants, shows what waits:
 
 - A tenant's creates are made one at a time, under its lock, so that its caps are counted with the insert
-  (Quotas and usage): 5 connections on average wait for a tenant's lock, and 5 more are in a create's
-  transaction, between two statements, waiting for their replica to send the next. One tenant's creates
-  get slower as replicas are added (336 a second to 222) because the lock is then passed between
-  processes; 8 tenants' go on side by side, 550 to 800 a second.
+  (Quotas and usage), and each is a commit of its own, made under the lock: while tasks are made, 1 to 3
+  connections on average wait for a tenant's lock with 8 tenants, and 18 to 21 of the 30 with one, behind
+  one that is at work, six times in ten on its commit (`WALWrite`, `WALSync`). So one tenant's creates go
+  at the rate of commits made one after another, and slower as replicas are added (689 a second to 414),
+  with more of the others' commits ahead of each in the log; 8 tenants' go on side by side.
 - Postgres commits the transactions that announce something (`NOTIFY`: every batch of events, every task's
-  end) one at a time, behind a lock on its queue of notices (`Lock:object` in `pg_stat_activity`): 2
-  connections wait for it on average, and 2 more for the log to reach the disk (`WALWrite`, `WALSync`),
-  which each of those commits waits for in its turn. A run's events are written one after another, so
-  what a commit takes is what a run takes, and with a fixed number running, what the service does.
+  end) one at a time, behind a lock on its queue of notices (`Lock:object` in `pg_stat_activity`): 3
+  connections wait for it on average, more than for anything else, and 1 or 2 more for the log to reach
+  the disk, which each of those commits waits for in its turn. A run's events are written one after
+  another, so what a commit takes is what a run takes, and with a fixed number running, what the service
+  does. Announcing less would not shorten that wait: it is for the commit, one to a batch of events
+  whatever the batch announces, and a batch has no notice to spare, as no two of its events are one
+  task's (of 40,000 events in each of six such runs, none shared its batch with another of its task).
+  The same load with one notice for a task's events in a batch, tried three times beside three as it is,
+  had 3.2, 3.0 and 2.3 connections waiting there against 3.1, 3.4 and 2.7, and ended as many tasks.
 - A claim is one task and one commit under the claims' lock, which all replicas share, and a replica makes
   one at a time. With `concurrency` at 600 (and 4,000 tasks) no more than 230 ever ran at once, with tasks
   queued all the while, and 250 to 380 a second ended, by one replica or by three: the rate the claims
@@ -1647,6 +1663,22 @@ the lock and the claim are sent together and the database commits without waitin
 replicas, above): 185 run at once, and the same load, run before and after three times each, went from 224
 tasks a second to 283 with one replica and 8 tenants, 224 to 276 with two and 201 to 277 with three (with
 one tenant, whose creates take most of the pool: 172 to 182, 153 to 188 and 194 to 215).
+
+A tenant's creates held each other back the same way. A create was a transaction made a statement at a
+time under the tenant's lock (the lock, the look for an `Idempotency-Key`, a count for each cap, the
+insert, the key's insert, the commit), and the lock was held through each of its replica's turns to read a
+reply: with 3 replicas and one tenant, some 25 of the 30 connections waited for the lock while the one
+holding it sat idle in its transaction half to three quarters of the time, waiting for its replica; with
+8 tenants 4 waited, and 4 more sat idle holding a lock each. Now a create is sent as one batch, as a claim
+is, and the database commits it without waiting for the replica: the lock, a statement that frees the key
+if it has run out or its task is gone, and one statement that looks for the key, counts the caps that are
+set, inserts the task if the key made none and the tenant is under each cap, and records the key. No
+connection sits idle in a create any more. The same load, before and after by turns, three times each
+beside other work: one tenant's tasks made a second went from 423, 307 and 462 to 701, 689 and 607 with
+one replica, from 373, 361 and 394 to 533, 490 and 471 with two, and from 333, 316 and 301 to 433, 414
+and 396 with three. 8 tenants' waited less for each other before, and gained less or nothing the runs
+can tell: 1,307, 1,015 and 1,169 to 1,232, 1,123 and 1,067 with one replica, 842, 847 and 853 to 856, 973
+and 1,189 with two, 764, 661 and 566 to 690, 868 and 1,044 with three.
 
 ### Database size and upgrades
 
