@@ -43,7 +43,8 @@ export interface Quotas {
 
 /** A cap a new task is refused at: the queue's, or one of the quotas. */
 export type Cap = "maxQueued" | keyof Quotas;
-const CAPS: Cap[] = ["maxQueued", "tasksPerDay", "usdPerDay", "usdPerMonth"];
+/** The caps, in the order a refusal names the first the tenant is at. */
+export const CAPS: Cap[] = ["maxQueued", "tasksPerDay", "usdPerDay", "usdPerMonth"];
 
 /** The caps a new task must keep within, checked with its insert (Store.createTask), and the time it is made at. */
 export interface Caps extends Quotas {
@@ -1015,12 +1016,11 @@ class SqliteStore implements Store {
 }
 
 /**
- * A tenant's key (its two parameters, in either store's placeholders) with the task it made: the key's hash
- * and time beside the task's columns, which are null if the task is gone.
+ * A tenant's key (its two parameters) with the task it made, in SQLite: the key's hash and time beside the
+ * task's columns, which are null if the task is gone. (Postgres reads a key in the statement that admits
+ * the task: store-pg.ts's admission.)
  */
-export const idempotent = (tenant: string, key: string) =>
-  `SELECT i.hash AS idem_hash, i.created AS idem_created, t.* FROM idempotency i LEFT JOIN tasks t ON t.id = i.task WHERE i.tenant = ${tenant} AND i.key = ${key}`;
-const IDEMPOTENT = idempotent("?", "?");
+const IDEMPOTENT = "SELECT i.hash AS idem_hash, i.created AS idem_created, t.* FROM idempotency i LEFT JOIN tasks t ON t.id = i.task WHERE i.tenant = ? AND i.key = ?";
 
 /** Whether the task an event or an approval is for (?1) still keeps them, in SQLite's inserts. */
 const LIVE = "EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND purged IS NULL)";
