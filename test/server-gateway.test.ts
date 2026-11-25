@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { costOf } from "../src/prices.ts";
 import { Breaker, type Gateway, type GatewayConfig, startGateway, withModel } from "../server/gateway.ts";
-import { type Admission, Limiter } from "../server/limits.ts";
+import { type Admission, Limiter, type LimiterOptions } from "../server/limits.ts";
 import { Redis, RedisUnsentError } from "../server/redis.ts";
 import { MemoryState, RedisState, SharedState, type State, StateError, utcDay } from "../server/state.ts";
 import { mintToken, type TokenPayload, verifyToken } from "../server/token.ts";
@@ -1234,6 +1234,177 @@ describe("the gateway's queue", () => {
     await until(() => order.length === 301, "all to be let through");
     assert.deepEqual(trips.slice(0, 5).map((trip) => trip.length), [1, 2, 4, 8, 16]);
     assert.equal(order.indexOf("other"), 31);
+  });
+
+  /**
+   * A flood of `flood` requests under `options`, the counts a MemoryState's behind the distant one, and
+   * `others` requests of another tenant that come while the round of 16 that takes the flood from 15 slots
+   * to 31 is with the state. `held` are the requests let through, of each tenant and the most of both at once.
+   */
+  async function floodAndOther(options: Omit<LimiterOptions, "maxWaitMs">, { flood = 40, others = 1, before = async () => {} }: { flood?: number; others?: number; before?: (limiter: Limiter) => Promise<unknown> } = {}) {
+    const memory = new MemoryState();
+    closing.push(() => memory.close());
+    const limits = (tenant: string) => ({ tenant: options.tenants?.[tenant] ?? {}, global: options.global });
+    const held = { flood: 0, other: 0, most: 0 };
+    const want = (tenant: "flood" | "other", admission: Promise<Admission>) =>
+      admission.then((let_) => ("release" in let_ && (held.most = Math.max(held.most, ++held[tenant] + held[tenant === "flood" ? "other" : "flood"])), let_));
+    let asked = 0;
+    let other: Promise<Admission>[] | undefined;
+    const { state, trips, released } = distant((tenant, id) => {
+      if (tenant === "flood" && ++asked === 16) other = Array.from({ length: others }, () => want("other", limiter.acquire("other")));
+      return memory.admit(tenant, id, limits(tenant));
+    });
+    const release = state.release.bind(state);
+    state.release = (tenant, id) => (memory.release(tenant), release(tenant, id));
+    const limiter = new Limiter({ ...options, maxWaitMs: 5000 }, state);
+    closing.push(() => limiter.close());
+    await before(limiter);
+    for (let i = 0; i < flood; i++) void want("flood", limiter.acquire("flood"));
+    await until(() => other !== undefined, "the round of 16 to be asked for");
+    return { limiter, held, trips, released, other: other! };
+  }
+
+  it("keeps back a round's last slot for another tenant's request that came meanwhile, and gives it up when that was the last of the room", async () => {
+    // 1, 2, 4 and 8 of the flood's are through and 16 more asked for, which is all the room, when the other comes.
+    const { held, trips, released, other } = await floodAndOther({ global: { concurrent: 31 } });
+    assert.ok("release" in (await other[0]), "the other tenant's request was let through with no slot given back by a reply's end");
+    assert.deepEqual({ ...held }, { flood: 30, other: 1, most: 31 });
+    // The round; the next, of the other's request and the flood's 10 still waiting but the one whose slot is
+    // kept back, all refused; then the other's asked for again, behind the slot given up.
+    assert.deepEqual(trips.slice(0, 7).map((trip) => trip.length), [1, 2, 4, 8, 16, 10, 1]);
+    assert.deepEqual(released, [trips[4][15]], "the last slot the round was let, and no other");
+    assert.equal(trips[5][0], trips[6][0], "the same request, asked for again");
+  });
+
+  it("gives a slot kept back to its own tenant when there was room for the other's request too", async () => {
+    const { limiter, held, trips, released, other } = await floodAndOther({ global: { concurrent: 100 } });
+    assert.ok("release" in (await other[0]));
+    await until(() => held.flood === 40, "all the flood's requests to be let through");
+    assert.deepEqual(released, []);
+    // No round trip more, and no question: the next round asks for the other's request and the flood's last
+    // 9, and the slot kept back went on to the flood's 31st.
+    assert.deepEqual(trips.map((trip) => trip.length), [1, 2, 4, 8, 16, 10]);
+    assert.equal(new Set(trips.flat()).size, 41, "each request asked for once");
+    assert.equal(limiter.queued, 0);
+  });
+
+  it("shares a round's slots with the requests of another tenant that came meanwhile, as their turns would have", async () => {
+    // One question at a time, the 16 slots after the flood's 15th would have gone to the flood and the
+    // other in turn while the other had requests waiting: 11 and 5 here.
+    const five = await floodAndOther({ global: { concurrent: 31 } }, { others: 5 });
+    for (const admission of await Promise.all(five.other)) assert.ok("release" in admission);
+    assert.deepEqual({ ...five.held }, { flood: 26, other: 5, most: 31 });
+    assert.deepEqual(five.released, five.trips[4].slice(11).reverse(), "the last five slots the round was let");
+    // The other's five and the flood's 9 that no slot is kept back for; then the five again, each behind a slot given up.
+    assert.deepEqual(five.trips.slice(5, 7).map((trip) => trip.length), [14, 5]);
+    // And 8 each when the other has as many waiting as the flood, or more.
+    const many = await floodAndOther({ global: { concurrent: 31 } }, { others: 20 });
+    await until(() => many.held.other === 8, "the other's share to be let through");
+    assert.deepEqual({ ...many.held }, { flood: 23, other: 8, most: 31 });
+    assert.equal(many.limiter.queued, 17 + 12);
+  });
+
+  it("keeps the slots back while the other tenant has more waiting than a round asks for, until the room ends", async () => {
+    // The other's 40 come when the flood holds 15 of 79. The round on its way takes the flood to 31, 8 of
+    // them kept back; the next has room for 16 of each, and the other has more waiting, so the 8 stay kept
+    // back; the third finds room for 8 of each, and the 8 are given up: 32 each of the 64 since the other came.
+    const { limiter, held, released } = await floodAndOther({ global: { concurrent: 79 } }, { flood: 100, others: 40 });
+    await until(() => held.flood + held.other === 79, "all the room to be taken");
+    assert.deepEqual({ ...held }, { flood: 15 + 32, other: 32, most: 79 });
+    assert.equal(released.length, 8);
+    assert.equal(limiter.queued, 53 + 8);
+  });
+
+  it("loses no slot to a request that claims one and is at its own tenant's limit", async () => {
+    // The other tenant has its one request in flight already: the slot the flood gives up for its second
+    // is no use to it, and is the flood's again with the next round.
+    let first: Admission | undefined;
+    const { limiter, held, released, other } = await floodAndOther({ global: { concurrent: 32 }, tenants: { other: { concurrent: 1 } } }, { before: async (limiter) => (first = await limiter.acquire("other")) });
+    await until(() => held.flood === 31, "the flood to have all the room but the other's one");
+    assert.equal(released.length, 1);
+    assert.equal(limiter.queued, 10, "the flood's other 9 and the other's second wait");
+    assert.ok(first && "release" in first);
+    first.release();
+    assert.ok("release" in (await other[0]), "the other's second went when its first ended, before any of the flood's");
+    assert.equal(held.flood, 31);
+  });
+
+  it("asks for no request under the id of a slot kept back", async () => {
+    // The slots by their ids, as Redis has them: asking again for one that is held answers that it is
+    // taken, and takes no other. The round of four is told to wait for its first request and is let the
+    // other three (another gateway gave slots back between the questions), so the three go to the first
+    // three requests, and the fourth, whose id names the slot kept back for the other tenant's request
+    // that came meanwhile, is not one of those that wait for it.
+    const slots = new Set<string>();
+    const again: string[] = [];
+    let other: Promise<Admission> | undefined;
+    const { state, trips } = distant((_tenant, id, asked) => {
+      if (asked === 4) return Infinity;
+      if (asked === 5) other = limiter.acquire("other");
+      if (slots.has(id)) again.push(id);
+      slots.add(id);
+      return 0;
+    });
+    const limiter = new Limiter({ global: { concurrent: 100 }, maxWaitMs: 5000 }, state);
+    const flood = await Promise.all(Array.from({ length: 8 }, () => limiter.acquire("flood")));
+    assert.ok(flood.every((admission) => "release" in admission) && other && "release" in (await other));
+    assert.deepEqual(trips.slice(0, 3).map((trip) => trip.length), [1, 2, 4]);
+    assert.deepEqual(again, [], "asked for a slot that was held");
+    assert.equal(slots.size, 9, "a slot for each request let through");
+  });
+
+  it("keeps the limits and loses no slot, whatever comes while a round is with the state", async () => {
+    // Bursts of four tenants, replies that end and requests that leave at any moment, against limits for
+    // all and for one tenant: never more in flight than they allow, every request let through in the end
+    // and nothing left taken.
+    // The slots by their ids, as Redis has them: asking again for one that is held takes no other.
+    const options = { global: { concurrent: 24 }, tenants: { b: { concurrent: 9 } } };
+    const slots = new Map<string, string>();
+    const wrong: string[] = [];
+    const { state } = distant((tenant, id) => {
+      if (slots.has(id)) return wrong.push(`asked for a slot that is held: ${id}`), 0;
+      if (slots.size >= 24 || (tenant === "b" && [...slots.values()].filter((of) => of === "b").length >= 9)) return Infinity;
+      slots.set(id, tenant);
+      return 0;
+    });
+    state.release = (_tenant, id) => new Promise((done) => setImmediate(() => done(void (slots.delete(id) || wrong.push(`gave back a slot that is not held: ${id}`)))));
+    const limiter = new Limiter({ ...options, maxWaitMs: 20_000 }, state);
+    closing.push(() => limiter.close());
+    let seed = 12345;
+    const random = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0), Math.floor((seed / 2 ** 32) * n));
+    const flying = { a: 0, b: 0, c: 0, d: 0 };
+    const count = { through: 0, left: 0, wanted: 0 };
+    const over: string[] = [];
+    const request = async (tenant: keyof typeof flying) => {
+      count.wanted++;
+      const gone = new AbortController();
+      if (random(10) === 0) setTimeout(() => gone.abort(), random(4));
+      const admission = await limiter.acquire(tenant, gone.signal);
+      if (!("release" in admission)) return void count.left++;
+      count.through++;
+      flying[tenant]++;
+      const all = flying.a + flying.b + flying.c + flying.d;
+      if (all > 24 || flying.b > 9) over.push(`${all} in flight, ${flying.b} of b`);
+      await new Promise((done) => setTimeout(done, random(6)));
+      flying[tenant]--;
+      admission.release();
+    };
+    const requests: Promise<void>[] = [];
+    for (let burst = 0; burst < 60; burst++) {
+      const tenant = (["a", "a", "b", "c", "d"] as const)[random(5)];
+      for (let n = 1 + random(30); n > 0; n--) requests.push(request(tenant));
+      await new Promise((done) => setTimeout(done, random(3)));
+    }
+    await Promise.all(requests);
+    assert.deepEqual(over, []);
+    assert.deepEqual(wrong, []);
+    assert.equal(count.through + count.left, count.wanted);
+    assert.ok(count.left <= count.wanted / 5, `${count.left} of ${count.wanted} were turned away`);
+    await limiter.settle(1000);
+    assert.equal(limiter.queued, 0);
+    // A slot let to a request that had left goes back by itself, a moment after.
+    await until(() => slots.size === 0, "every slot to be given back");
+    assert.ok(count.through > 500);
   });
 });
 
