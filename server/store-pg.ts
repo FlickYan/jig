@@ -361,7 +361,6 @@ export class PostgresStore implements Store {
     };
     // The tenant's turn first: its creates that wait for it take none of the places of all the tenants'.
     // (One of its own at a time where the pool is so small that two would be all the tenants' places.)
-    if (process.env.JIG_NO_TURNS) return create(); // SCRATCH
     const all = Math.max(1, this.pool.max - 2);
     return this.turn(`tenant ${tenant}`, all > 2 ? 2 : 1, () => this.turn("creates", all, create));
   }
@@ -369,9 +368,10 @@ export class PostgresStore implements Store {
   /**
    * Runs a create in its turn: as one of two of its tenant's in this process (`line` is the tenant's), and
    * then as one of all but two of the pool's connections' worth of creates (the line of them all). The
-   * database makes a tenant's creates one at a time anyway, under the tenant's lock, and each that waited
-   * for the lock there held one of the pool's connections meanwhile. A replica that freezes in the middle of
-   * a create holds that lock until it wakes, or until the database ends its transaction a minute on, and the
+   * database makes a tenant's creates one at a time anyway, under the tenant's lock, and each that waits
+   * for the lock there holds one of the pool's connections meanwhile. When a create was a transaction made
+   * a statement at a time, a replica that froze in the middle of one held that lock until it woke, or
+   * until the database ended its transaction a minute on (one of a release before this still does), and the
    * tenant's creates that came to another replica meanwhile, its clients' retries among them, soon held
    * every connection of that replica's pool: its renewals of its leases and its runs' events and outcomes
    * waited for one behind them, and past a lease its tasks were ended as a gone replica's, a live one's and

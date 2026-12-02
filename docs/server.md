@@ -450,17 +450,16 @@ client that had no answer posts again, with its `Idempotency-Key` if it wants on
 still made a statement at a time (a tenant's API keys replaced, a task purged) are ended by the server once
 left idle for over a minute (`idle_in_transaction_session_timeout`, which each connection asks for), so a
 replica that freezes or is cut off in one holds its locks that long at most, not until the server's TCP
-keepalive notices. PENDING-MERGE-TEXT and it connects again. Each connection asks the server to end a transaction left idle for over a minute
-(`idle_in_transaction_session_timeout`), so a replica that freezes or is cut off while it holds a tenant's
-lock on its new tasks (a create is several statements under it) holds up that tenant's creates through the
-others for that long at most, not until the server's TCP keepalive notices. Meanwhile each of the others
-has two of that tenant's creates in the database, waiting for the lock, and the rest wait in the replica
-itself, in the order they came, each for as long as a query waits for a connection at most (below), once
-for its tenant's turn, once for the replica's and once for the connection, so three times that at worst; and
-the creates of all its tenants together leave two of its pool's connections alone. So the other tenants'
-tasks are still made through it, its leases renewed and its runs' events and outcomes stored: a pool that
-one tenant's waiting creates filled had the replica's own tasks ended as a gone replica's, past a lease.
-(With a pool of four or fewer, one of a tenant's creates is in the database at a time.) A
+keepalive notices. A tenant's creates wait for each other all the same, under its lock, and a replica has
+two of a tenant's in the database at a time, one at work or waiting for the lock and one behind it; the
+rest wait in the replica itself, in the order they came, each for as long as a query waits for a
+connection at most (below), once for its tenant's turn, once for the replica's and once for the
+connection, so three times that at worst; and the creates of all its tenants together leave two of its
+pool's connections alone. So whatever holds a tenant's lock (a replica of a release before this one,
+frozen in a create it made a statement at a time, held it for up to that minute), the other tenants' tasks
+are still made through the replica, its leases renewed and its runs' events and outcomes stored: a pool
+that one tenant's waiting creates filled had the replica's own tasks ended as a gone replica's, past a
+lease. (With a pool of four or fewer, one of a tenant's creates is in the database at a time.) A
 replica that crashes leaves its runs going until another ends its tasks as `error`, once their leases run
 out, and stops their Jobs or containers (above); the others go on. A database that all of them lose for
 longer than a lease ends none of their tasks: once it is back, each waits a round of renewals before it
@@ -1697,16 +1696,12 @@ columns against each other, not as the most a machine does), the medians of thre
 
 | | 1 replica | 2 replicas | 3 replicas |
 |---|---|---|---|
-| one tenant: tasks made a second (p99) | 689 (101 ms) | 490 (117 ms) | 414 (122 ms) |
-| one tenant: tasks run to their end a second | 303 | 278 | 298 |
-| 8 tenants: tasks made a second (p99) | 1,123 (65 ms) | 973 (95 ms) | 868 (97 ms) |
-| 8 tenants: tasks run to their end a second | 306 | 331 | 329 |
-| 8 tenants: events stored a second | 6,100 | 6,600 | 6,600 |
-| 8 tenants: each replica's CPU, of one core | 47% | 34% | 26% |
-
-(These six rows were measured beside other work on that machine, unlike the table above: with nothing
-else at work the runs ended 405 to 444 tasks a second with 8 tenants, before a create was sent as one
-batch, which is told below.)
+| one tenant: tasks made a second (p99) | 621 (99 ms) | 565 (117 ms) | 566 (109 ms) |
+| one tenant: tasks run to their end a second | 453 | 462 | 442 |
+| 8 tenants: tasks made a second (p99) | 1,341 (73 ms) | 1,298 (66 ms) | 1,253 (65 ms) |
+| 8 tenants: tasks run to their end a second | 460 | 408 | 448 |
+| 8 tenants: events stored a second | 9,200 | 8,200 | 9,000 |
+| 8 tenants: each replica's CPU, of one core | 58% | 33% | 29% |
 
 In every run each task succeeded, was started once, by one replica, and has its 20 events and one row in
 the usage ledger; the followed streams had each event once, in order, then `done`; and by the runners' own
@@ -1721,11 +1716,12 @@ the rate hangs on is in the database they share, where `pg_stat_activity`, read 
 of 3 replicas and 8 tenants, shows what waits:
 
 - A tenant's creates are made one at a time, under its lock, so that its caps are counted with the insert
-  (Quotas and usage), and each is a commit of its own, made under the lock: while tasks are made, 1 to 3
-  connections on average wait for a tenant's lock with 8 tenants, and 18 to 21 of the 30 with one, behind
-  one that is at work, six times in ten on its commit (`WALWrite`, `WALSync`). So one tenant's creates go
-  at the rate of commits made one after another, and slower as replicas are added (689 a second to 414),
-  with more of the others' commits ahead of each in the log; 8 tenants' go on side by side.
+  (Quotas and usage), and each is a commit of its own, made under the lock: the one that holds it is at
+  work, six times in ten on its commit (`WALWrite`, `WALSync`), and behind it wait one more of the
+  tenant's from each replica, in the database, and the rest in their replicas (Several replicas, above).
+  So one tenant's creates go at the rate of commits made one after another, and no faster as replicas are
+  added (621 a second to 566), with more of the others' commits ahead of each in the log; 8 tenants' go on
+  side by side.
 - Postgres commits the transactions that announce something (`NOTIFY`: every batch of events, every task's
   end) one at a time, behind a lock on its queue of notices (`Lock:object` in `pg_stat_activity`): 3
   connections wait for it on average, more than for anything else, and 1 or 2 more for the log to reach
@@ -1740,7 +1736,7 @@ of 3 replicas and 8 tenants, shows what waits:
   one at a time. With `concurrency` at 600 (and 4,000 tasks) no more than 230 ever ran at once, with tasks
   queued all the while, and 250 to 380 a second ended, by one replica or by three: the rate the claims
   went at.
-- The pool's 10 connections are all in use during the creates (some 35 queries waited for one at once, on
+- The pool's 10 connections are all in use during the creates (some 15 to 25 queries waited for one at once, on
   one replica), but a pool of 40 (`POOL=40`) ran no more: what a query waits for is behind the connection.
 
 Replicas are for surviving the loss of one, and for the room their machines give the runs (the local
@@ -1762,7 +1758,7 @@ time under the tenant's lock (the lock, the look for an `Idempotency-Key`, a cou
 insert, the key's insert, the commit), and the lock was held through each of its replica's turns to read a
 reply: with 3 replicas and one tenant, some 25 of the 30 connections waited for the lock while the one
 holding it sat idle in its transaction half to three quarters of the time, waiting for its replica; with
-8 tenants 4 waited, and 4 more sat idle holding a lock each. Now a create is sent as one batch, as a claim
+8 tenants 4 waited, and 5 or 6 more sat idle holding a lock each. Now a create is sent as one batch, as a claim
 is, and the database commits it without waiting for the replica: the lock, a statement that frees the key
 if it has run out or its task is gone, and one statement that looks for the key, counts the caps that are
 set, inserts the task if the key made none and the tenant is under each cap, and records the key. No
@@ -1772,23 +1768,20 @@ one replica, from 373, 361 and 394 to 533, 490 and 471 with two, and from 333, 3
 and 396 with three. 8 tenants' waited less for each other before, and gained less or nothing the runs
 can tell: 1,307, 1,015 and 1,169 to 1,232, 1,123 and 1,067 with one replica, 842, 847 and 853 to 856, 973
 and 1,189 with two, 764, 661 and 566 to 690, 868 and 1,044 with three.
-Creates take less of a replica's pool since: two of a tenant's are in the database at a time, and those of
-all the tenants leave two connections alone (Several replicas, above, and the next section for why). The
-table above is from before that. The scheduler's and the streams' queries no longer wait for a connection
-behind the creates: with three replicas and one tenant, a read of a task took 1 ms where it took 7, an event
-was stored in 5 ms where it took 12, and at most 2 queries waited for a connection of a pool where 12 to 19
-did (one run each). The runs' events are then written in more and smaller batches (1,830 statements a
-replica where 760 were), each a commit that the creates' commits share the database with, so a burst of
-creates is made more slowly, and where the creates are what the tasks wait for, as with one tenant and three
-replicas, fewer tasks end a second. The same load, run before and after three times each, in turn, with
-other work on the machine both times; the medians:
+Creates take less of a replica's pool since, too: two of a tenant's are in the database at a time, and
+those of all the tenants leave two connections alone (Several replicas, above, and the next section for
+what it was made for). The scheduler's and the streams' queries then wait less for a connection behind the
+creates, and a burst of creates is made more slowly while the tasks that are running end sooner. The
+tables above are with it. The same load with the creates' turns and without, three times each, in turn,
+with nothing else at work on the machine; the medians:
 
 | | 1 replica | 2 replicas | 3 replicas |
 |---|---|---|---|
-| one tenant: tasks made a second | 655 to 486 | 594 to 342 | 427 to 317 |
-| one tenant: tasks run to their end a second | 333 to 459 | 344 to 328 | 402 to 306 |
-| 8 tenants: tasks made a second | 1,616 to 1,194 | 1,177 to 966 | 944 to 899 |
-| 8 tenants: tasks run to their end a second | 489 to 436 | 444 to 444 | 446 to 436 |
+| one tenant: tasks made a second, without and with | 927 and 621 | 742 and 565 | 551 and 566 |
+| one tenant: tasks run to their end a second | 405 and 453 | 380 and 462 | 403 and 442 |
+| one tenant: most queries waiting for a connection, of a replica | 36 and 16 | 22 and 12 | 16 and 7 |
+| 8 tenants: tasks made a second | 1,547 and 1,341 | 1,294 and 1,298 | 1,128 and 1,253 |
+| 8 tenants: tasks run to their end a second | 466 and 460 | 441 and 408 | 419 and 448 |
 
 ### What the replicas keep while they die
 
@@ -1806,7 +1799,8 @@ posted to, and a stream that is cut, or silent for three seconds, is asked for a
 with `Last-Event-ID`. One task in three is cancelled, half of those at once and half of them half a run
 later. Meanwhile, in turn, some five seconds apart: one replica is killed (SIGKILL) and another started;
 one is frozen for two leases (SIGSTOP, then SIGCONT), in the middle of a create, holding a tenant's lock on
-its new tasks, if it can be caught there within 12 seconds; every connection the replicas hold to the
+its new tasks, if it can be caught there within 12 seconds (it could while a create was a transaction
+made a statement at a time; sent together, as it is now, none of 8 runs caught one); every connection the replicas hold to the
 database is closed (`pg_terminate_backend`), once and then five times 150 ms apart; and one is sent SIGTERM
 while it runs tasks, and another started in its place.
 
@@ -1856,7 +1850,9 @@ What it found, in 3 runs of 3 before the changes below and none of 14 after (11 
   of a replica's pool: its round of renewals waited for a connection too, and its own tasks, of every
   tenant, were ended as a gone replica's (8 of them, in the one run of the three that caught the replica
   there). Now creates wait their turn in the replica and leave it two connections (Several replicas,
-  above).
+  above); and since a create is sent to the database together, a frozen replica holds no tenant's lock
+  at all. Either change alone was enough for the script: 6 runs without the turns and 2 with them, both
+  with creates sent together, held every check.
 
 Nothing else failed: no cut of the connections lost a task or ended one, and neither a kill nor a SIGTERM
 left anything behind.
