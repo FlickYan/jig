@@ -446,7 +446,8 @@ and it connects again. Each connection asks the server to end a transaction left
 lock on its new tasks (a create is several statements under it) holds up that tenant's creates through the
 others for that long at most, not until the server's TCP keepalive notices. Meanwhile each of the others
 has two of that tenant's creates in the database, waiting for the lock, and the rest wait in the replica
-itself, in the order they came, each for as long as a query waits for a connection at most (below); and
+itself, in the order they came, each for as long as a query waits for a connection at most (below), once
+for its tenant's turn, once for the replica's and once for the connection, so three times that at worst; and
 the creates of all its tenants together leave two of its pool's connections alone. So the other tenants'
 tasks are still made through it, its leases renewed and its runs' events and outcomes stored: a pool that
 one tenant's waiting creates filled had the replica's own tasks ended as a gone replica's, past a lease.
@@ -1727,16 +1728,16 @@ What it checks, and exits with 1 and each failure's task and times otherwise:
   anything but its log's lines. Each one's `jig_service_store_errors_total` and
   `jig_service_lease_errors_total` are printed: up to 9 writes of a replica's tried again around the cuts,
   one or two given up on (a run's events aren't tried again while it is being stopped), and a round of
-  renewals that failed, the frozen replica's as it woke for the most part.
+  renewals that failed (in the one run whose logs were read for it, a round whose connection was cut).
 
 What it found, in 3 runs of 3 before the changes below and none of 14 after (11 as above, 3 with
 `leaseSeconds` 2):
 
 - The frozen replica, awake again, went on with runs whose tasks the others had ended, until its next round
-  of renewals found it held them no longer, and their events of those few milliseconds were stored: 2 to 9
-  events a run, on tasks that had ended, and in two of the runs streams had said `done` without them. The
-  store now keeps no event or approval for a task that has ended, a replica whose run's event is refused
-  stops the run there, and the end of a task whose lease ran out waits for a write of its events that is
+  of renewals found it held them no longer, and their events of those few milliseconds were stored: 2 to 16
+  events a run (six runs), on tasks that had ended, and in some of the runs streams had said `done` without
+  them. The store now keeps no event or approval for a task that has ended, a replica whose run's event
+  is refused stops the run there, and the end of a task whose lease ran out waits for a write of its events that is
   under way, as that write waits for it (Scheduling, above).
 - When the replica froze in the middle of a create, that tenant's creates through the other replicas, and
   its clients' retries of them, waited for the tenant's lock on a connection each, and soon held all ten

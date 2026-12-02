@@ -432,6 +432,36 @@ describe("replicas purging tasks on one Postgres", { skip: NO_POSTGRES }, () => 
     assert.deepEqual([await event, await approval], [false, undefined]);
     assert.deepEqual([await seqs(second), await one.approvals(second)], [[1], []]);
   });
+
+  // The end of lapsed tasks locks them in the order of their ids. A renewal that locked them as it came on
+  // them held one the end needed and waited for one the end held: the replica that was frozen or cut off
+  // for a lease, renewing as it wakes while another's round ends its tasks. Postgres broke that after a
+  // second with "deadlock detected", and the round of one of them failed.
+  it("renew lapsed leases while another ends their tasks, neither holding what the other waits for", async () => {
+    const { one, other, db } = await two();
+    // Two tasks, the one made first with the greater id: a renewal in the order of the rows, or of the ids
+    // it was given, comes on that one first, and the end on the other.
+    let pair: string[] | undefined;
+    while (!pair) {
+      const [first, second] = [(await one.createTask("a", QUIET)).id, (await one.createTask("a", QUIET)).id];
+      if (second < first) pair = [first, second];
+      else for (const id of [first, second]) await one.cancelQueued(id);
+    }
+    for (const _ of pair) await one.claim("a", { ...TERMS, leaseMs: 1 });
+    await sleep(20);
+    // Both wait for the first task, which the test holds; the end has locked the second by then, and the
+    // renewal must have too, or it takes the first when the test lets go and then waits for the end.
+    const holding = await held(db, async (client) => await client.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [pair[0]]));
+    const renewal = one.renew(pair, "r1", 60_000);
+    assert.equal(await pending(renewal), true);
+    const end = other.expire("its replica is gone");
+    assert.equal(await pending(end), true);
+    await holding.commit();
+    // The renewal was first: both leases are its replica's again, and the end, which waited, ends neither.
+    assert.deepEqual((await renewal).map(({ id }) => id).sort(), [...pair].sort());
+    assert.deepEqual(await end, []);
+    assert.deepEqual(await Promise.all(pair.map(async (id) => (await one.task(id))!.status)), ["running", "running"]);
+  });
 });
 
 // A replica that freezes (SIGSTOP, a long pause) in the middle of a create holds its tenant's lock on new

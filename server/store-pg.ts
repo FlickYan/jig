@@ -420,8 +420,14 @@ export class PostgresStore implements Store {
   }
 
   async renew(ids: string[], owner: string, leaseMs: number): Promise<{ id: string; cancel: boolean }[]> {
+    // The tasks are locked first, in the order of their ids, as the end of lapsed tasks locks them (expire):
+    // a replica that was frozen or cut off for a lease renews as it wakes, while another's round ends those
+    // very tasks, and an UPDATE alone locks the rows as it comes on them, so each held one the other waited
+    // for until Postgres failed one of them ("deadlock detected", after a second). FOR NO KEY UPDATE is the
+    // lock the UPDATE takes anyway: an event's write (LIVE, above) still doesn't wait for a renewal.
     const { rows } = await this.pool.query(
-      `UPDATE tasks SET lease_until = now() + $3 * interval '1 millisecond' WHERE id IN (${IDS}) AND owner = $2 AND status = 'running' RETURNING id, cancel_requested`,
+      `WITH mine AS (SELECT id FROM tasks WHERE id IN (${IDS}) AND owner = $2 AND status = 'running' ORDER BY id FOR NO KEY UPDATE)
+       UPDATE tasks SET lease_until = now() + $3 * interval '1 millisecond' WHERE id IN (SELECT id FROM mine) RETURNING id, cancel_requested`,
       [json(ids), owner, leaseMs],
     );
     return rows.map((row: Row) => ({ id: String(row.id), cancel: row.cancel_requested === true }));
@@ -433,7 +439,8 @@ export class PostgresStore implements Store {
     // frozen, or cut off, and back as this is done, and a write of its run's events that is under way is
     // waited for, as one that comes now waits for this and then stores nothing (LIVE, above). So a task that
     // has ended has all the events it will ever have. In the order of their ids, as a batch of events locks
-    // its tasks, so neither waits for the other while it holds what the other needs.
+    // its tasks and a renewal its own (renew), so none of them waits for another while it holds what that
+    // one needs.
     const { rows } = await this.pool.query(
       `WITH gone AS (SELECT id FROM tasks WHERE status = 'running' AND (lease_until IS NULL OR lease_until < now() - $2 * interval '1 millisecond') ORDER BY id FOR UPDATE),
          done AS (UPDATE tasks SET status = 'error', error = $1, ended = now() WHERE id IN (SELECT id FROM gone) RETURNING ${DONE}), ${ledger()} ${NOTIFY_DONE}`,
