@@ -324,14 +324,19 @@ export interface Store {
    * expire, cancelQueued and retireTenants) writes its row of the usage ledger in the same transaction, once.
    */
   finish(id: string, owner: string, outcome: Outcome): Promise<boolean>;
-  /** Keeps one of a task's events; one with a seq already kept is ignored. */
-  addEvent(task: string, seq: number, event: object): Promise<void>;
+  /**
+   * Keeps one of a task's events; one with a seq already kept is ignored. False if the task takes no more,
+   * and nothing was kept: it has ended, was purged or isn't there. A task's events are whole once it has
+   * ended, which its streams count on (they read the status, then the events, and say done): a replica that
+   * was frozen or cut off past its lease comes back to a task another has ended, and adds nothing to it.
+   */
+  addEvent(task: string, seq: number, event: object): Promise<boolean>;
   /**
    * A task's events after seq `after`, in order: the first `limit` of them, if it is given. With `bytes`, it
    * stops sooner, after the event that takes their JSON (as stored, in UTF-8) to `bytes`.
    */
   events(task: string, after?: number, limit?: number, bytes?: number): Promise<{ seq: number; event: object }[]>;
-  /** Keeps an approval a task's jig asked for; undefined if the task has one with its id already. */
+  /** Keeps an approval a task's jig asked for; undefined if the task has one with its id already, or takes no more (as addEvent). */
   addApproval(task: string, request: ApprovalRequest): Promise<Approval | undefined>;
   approval(task: string, id: string): Promise<Approval | undefined>;
   /** A task's approvals, in the order they were asked for. */
@@ -934,13 +939,15 @@ class SqliteStore implements Store {
     }
   }
 
-  // Nothing is stored for a purged task, or for one the store doesn't have: a run's late event, say, from a
-  // replica that hadn't heard. Silently, as for a seq already kept.
-  async addEvent(task: string, seq: number, event: object): Promise<void> {
+  // Nothing is stored for a task that has ended (a purged one has), or for one the store doesn't have: a
+  // run's late event, say, from a replica that hadn't heard. The caller is told, not failed.
+  async addEvent(task: string, seq: number, event: object): Promise<boolean> {
     const json = JSON.stringify(event);
     return this.write(() => {
       this.insertEvent ??= this.db.prepare(`INSERT OR IGNORE INTO events (task, seq, json) SELECT ?1, ?2, ?3 WHERE ${LIVE}`);
-      this.insertEvent.run(task, seq, json);
+      if (Number(this.insertEvent.run(task, seq, json).changes) > 0) return true;
+      // Nothing was written: the seq is kept already, or the task takes no more.
+      return (this.db.prepare(`SELECT ${LIVE} AS live`).get(task) as Row).live === 1;
     });
   }
 
@@ -1022,8 +1029,12 @@ class SqliteStore implements Store {
  */
 const IDEMPOTENT = "SELECT i.hash AS idem_hash, i.created AS idem_created, t.* FROM idempotency i LEFT JOIN tasks t ON t.id = i.task WHERE i.tenant = ? AND i.key = ?";
 
-/** Whether the task an event or an approval is for (?1) still keeps them, in SQLite's inserts. */
-const LIVE = "EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND purged IS NULL)";
+/**
+ * Whether the task an event or an approval is for (?1) still takes them, in SQLite's inserts: not once it
+ * has ended (so nor once it is purged). A run's own are all written before its outcome is; one that comes
+ * after is from a replica that lost its lease on the task, which another ended.
+ */
+const LIVE = "EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND ended IS NULL AND purged IS NULL)";
 
 // What the metrics count, in SQL either store runs: through the status index, and the approvals of running
 // tasks only, as those of a task that ended are never answered.

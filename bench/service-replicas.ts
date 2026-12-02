@@ -19,7 +19,7 @@ import { type ChildProcess, fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Service, startService } from "../server/api.ts";
 import { createLog } from "../server/log.ts";
@@ -36,8 +36,15 @@ const CONCURRENCY = env("CONCURRENCY", 192);
 const EVENTS = env("EVENTS", 20);
 const RUN_MS = env("RUN_MS", 200);
 const POOL = env("POOL", 10);
-const SECRET = "the load test's secret";
-const key = (tenant: number) => `load-key-${tenant}`;
+// bench/service-chaos.ts, which kills such replicas under such a load, shares what is exported here.
+export const SECRET = "the load test's secret";
+export const key = (tenant: number) => `load-key-${tenant}`;
+/** The stand-in run's events: its steps, and the end that says what it spent. */
+export const step = (seq: number): JigEvent => ({ v: 1, seq, ts: new Date().toISOString(), type: "text", step: seq, text: `step ${seq} of the stand-in run, with a line of text about as long as a short reply is` });
+export const ending = (seq: number): JigEvent => ({ v: 1, seq, ts: new Date().toISOString(), type: "end", stop: "end_turn", exitCode: 0, usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 }, cost: 0.0001 });
+/** The config's tenants: `tenants` of them, each with its key and the most it may run at once. */
+export const tenantsOf = (tenants: number, concurrency: number) =>
+  Array.from({ length: tenants }, (_, n) => ({ id: `load-${n}`, keys: [createHash("sha256").update(key(n)).digest("hex")], concurrency, maxQueued: 1_000_000, maxStreams: 100_000 }));
 
 /** What the parent tells a replica to start with, and what a replica tells it back, over IPC. */
 interface Start {
@@ -48,7 +55,7 @@ interface Start {
   tenantConcurrency: number;
 }
 /** A run as its replica's runner saw it: from its start to its last event, on the machine's clock, in ms. */
-type Ran = [task: string, tenant: string, from: number, to: number];
+export type Ran = [task: string, tenant: string, from: number, to: number];
 interface Report {
   ran: Ran[];
   /** The CPU seconds the process used since its service started, and the seconds that took. */
@@ -73,13 +80,13 @@ function runner(events: number, ms: number, ran: Ran[]): Runner {
       return {
         events: (async function* (): AsyncGenerator<JigEvent> {
           for (let seq = 1; seq < events; seq++) {
-            yield { v: 1, seq, ts: new Date().toISOString(), type: "text", step: seq, text: `step ${seq} of the stand-in run, with a line of text about as long as a short reply is` };
+            yield step(seq);
             await new Promise((done) => setTimeout(done, ms / events));
           }
           // Its end is here: the scheduler stores this event and the outcome after, so the task still holds
           // its slot in the store when this is read, and two of these overlapping are two slots held at once.
           ran.push([task.id, tenant.id, from, performance.timeOrigin + performance.now()]);
-          yield { v: 1, seq: events, ts: new Date().toISOString(), type: "end", stop: "end_turn", exitCode: 0, usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 }, cost: 0.0001 };
+          yield ending(events);
         })(),
         wait: async () => ({ exitCode: 0, timedOut: false }),
         cancel: () => {},
@@ -137,7 +144,7 @@ function replica(): void {
           replicaId,
           maxStreams: 100_000,
           databasePool: { max: POOL },
-          tenants: Array.from({ length: tenants }, (_, n) => ({ id: `load-${n}`, keys: [createHash("sha256").update(key(n)).digest("hex")], concurrency: tenantConcurrency, maxQueued: 1_000_000, maxStreams: 100_000 })),
+          tenants: tenantsOf(tenants, tenantConcurrency),
         },
         { secret: SECRET, runner: runner(EVENTS, RUN_MS, ran), log: createLog("load", { level: "error" }) },
       );
@@ -168,7 +175,7 @@ const quantile = (sorted: number[], q: number) => sorted[Math.min(sorted.length 
 const ms = (n: number) => `${n.toFixed(n < 10 ? 1 : 0)} ms`;
 
 /** The next message of a child's, or its exit as a failure. */
-function heard<T>(child: ChildProcess): Promise<T> {
+export function heard<T>(child: ChildProcess): Promise<T> {
   return new Promise((done, failed) => {
     const gone = (code: number | null) => failed(new Error(`a replica exited (${code}) before it answered`));
     child.once("exit", gone);
@@ -180,7 +187,7 @@ function heard<T>(child: ChildProcess): Promise<T> {
 }
 
 /** The most intervals of `ran` open at once. An end at the instant of a start comes first: that slot was free. */
-function mostAtOnce(ran: Ran[]): number {
+export function mostAtOnce(ran: Ran[]): number {
   const edges = ran.flatMap(([, , from, to]) => [[from, 1], [to, -1]] as const).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   let open = 0;
   let most = 0;
@@ -303,8 +310,10 @@ async function scenario(replicas: number, tenants: number): Promise<void> {
   }
 }
 
-if (process.argv[2] === "replica") replica();
-else {
+// Only as the script that was run: service-chaos.ts imports this file for what it shares.
+const run = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (run && process.argv[2] === "replica") replica();
+else if (run) {
   if (!process.env.JIG_TEST_POSTGRES_URL) throw new Error("JIG_TEST_POSTGRES_URL isn't set: replicas share a Postgres database");
   try {
     console.log(`node ${process.version}, ${cpus().length} cores; TASKS=${TASKS} CLIENTS=${CLIENTS} CONCURRENCY=${CONCURRENCY} EVENTS=${EVENTS} RUN_MS=${RUN_MS} POOL=${POOL}`);

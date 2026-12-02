@@ -353,7 +353,10 @@ crashed, was killed, or lost the database) and is marked `error` by whichever re
 renews its own; it isn't run again, since its workspace is half changed, and what was still queued runs. So
 a crashed service's tasks end up to `leaseSeconds` after it is gone, and a service that restarts ends them
 in its first round, a third of `leaseSeconds` after it starts. A replica that finds it no longer holds a
-task it runs (its lease ran out while the database was away) stops the run. After a round of renewals that
+task it runs (its lease ran out while the database was away, or while the replica was frozen) stops the
+run: at its next round of renewals, or at the run's next event if that comes first, as the store keeps no
+event, approval or outcome for a task that has ended, whoever writes it. So a task that has ended has all
+the events it will ever have, which its streams count on when they say `done`. After a round of renewals that
 failed, or that took longer than two thirds of `leaseSeconds` (its queries hung while the database was cut
 off, and went through once it came back), a replica's next round that gets through in time renews its
 leases and ends no task; the round after ends those whose lease ran out. A replica that starts ends no task
@@ -447,7 +450,17 @@ client that had no answer posts again, with its `Idempotency-Key` if it wants on
 still made a statement at a time (a tenant's API keys replaced, a task purged) are ended by the server once
 left idle for over a minute (`idle_in_transaction_session_timeout`, which each connection asks for), so a
 replica that freezes or is cut off in one holds its locks that long at most, not until the server's TCP
-keepalive notices. A
+keepalive notices. PENDING-MERGE-TEXT and it connects again. Each connection asks the server to end a transaction left idle for over a minute
+(`idle_in_transaction_session_timeout`), so a replica that freezes or is cut off while it holds a tenant's
+lock on its new tasks (a create is several statements under it) holds up that tenant's creates through the
+others for that long at most, not until the server's TCP keepalive notices. Meanwhile each of the others
+has two of that tenant's creates in the database, waiting for the lock, and the rest wait in the replica
+itself, in the order they came, each for as long as a query waits for a connection at most (below), once
+for its tenant's turn, once for the replica's and once for the connection, so three times that at worst; and
+the creates of all its tenants together leave two of its pool's connections alone. So the other tenants'
+tasks are still made through it, its leases renewed and its runs' events and outcomes stored: a pool that
+one tenant's waiting creates filled had the replica's own tasks ended as a gone replica's, past a lease.
+(With a pool of four or fewer, one of a tenant's creates is in the database at a time.) A
 replica that crashes leaves its runs going until another ends its tasks as `error`, once their leases run
 out, and stops their Jobs or containers (above); the others go on. A database that all of them lose for
 longer than a lease ends none of their tasks: once it is back, each waits a round of renewals before it
@@ -457,7 +470,9 @@ second, and a cancel is found as leases are renewed.
 
 Each replica opens at most 10 connections to Postgres (and one more, which listens), and a query waits for
 one while all are in use, 10 seconds at most: past that it fails as one that took too long does, so the
-scheduler tries it again within its lease's deadline rather than wait on, and a request gets a 500.
+scheduler tries it again within its lease's deadline rather than wait on, and a request gets a 500. A
+create that waits its turn behind its tenant's others, or behind all the tenants', fails likewise after as
+long.
 `"databasePool": {"max": 20, "acquireTimeoutMs": 5000}` sets both (`max` 1 to 1,000, `acquireTimeoutMs`
 100 to 600,000; no other key); it is only for a Postgres database. Count `max` plus one per replica against
 the server's `max_connections`. `jig_service_db_pool_connections` (Metrics and logs) shows the connections
@@ -1757,6 +1772,94 @@ one replica, from 373, 361 and 394 to 533, 490 and 471 with two, and from 333, 3
 and 396 with three. 8 tenants' waited less for each other before, and gained less or nothing the runs
 can tell: 1,307, 1,015 and 1,169 to 1,232, 1,123 and 1,067 with one replica, 842, 847 and 853 to 856, 973
 and 1,189 with two, 764, 661 and 566 to 690, 868 and 1,044 with three.
+Creates take less of a replica's pool since: two of a tenant's are in the database at a time, and those of
+all the tenants leave two connections alone (Several replicas, above, and the next section for why). The
+table above is from before that. The scheduler's and the streams' queries no longer wait for a connection
+behind the creates: with three replicas and one tenant, a read of a task took 1 ms where it took 7, an event
+was stored in 5 ms where it took 12, and at most 2 queries waited for a connection of a pool where 12 to 19
+did (one run each). The runs' events are then written in more and smaller batches (1,830 statements a
+replica where 760 were), each a commit that the creates' commits share the database with, so a burst of
+creates is made more slowly, and where the creates are what the tasks wait for, as with one tenant and three
+replicas, fewer tasks end a second. The same load, run before and after three times each, in turn, with
+other work on the machine both times; the medians:
+
+| | 1 replica | 2 replicas | 3 replicas |
+|---|---|---|---|
+| one tenant: tasks made a second | 655 to 486 | 594 to 342 | 427 to 317 |
+| one tenant: tasks run to their end a second | 333 to 459 | 344 to 328 | 402 to 306 |
+| 8 tenants: tasks made a second | 1,616 to 1,194 | 1,177 to 966 | 944 to 899 |
+| 8 tenants: tasks run to their end a second | 489 to 436 | 444 to 444 | 446 to 436 |
+
+### What the replicas keep while they die
+
+`node bench/service-chaos.ts` runs the same replicas, as processes with stand-in runs on one Postgres, under
+a steady load while things are done to them, and then checks what must still be true. It needs
+`JIG_TEST_POSTGRES_URL` with a superuser's login: the replicas log in as a role it makes for the run and
+drops after, which is how their connections are told from every other session's on the server (the
+service's connections all carry the same `application_name`, and a session's `search_path` can't be read
+from another). Three replicas with `leaseSeconds` 3, `concurrency` 24 and 8 tenants that may each run 5 at
+once get 36 creates a second for some 45 seconds, a quarter of them the first tenant's, so tasks queue.
+Each create has an `Idempotency-Key` and is made again with it through the next replica after a 5xx, a
+dropped connection or two seconds without an answer; two keys in nine are sent again on purpose, with the
+same body and with another. One task in three is followed through another replica than the one it was
+posted to, and a stream that is cut, or silent for three seconds, is asked for again from the next replica
+with `Last-Event-ID`. One task in three is cancelled, half of those at once and half of them half a run
+later. Meanwhile, in turn, some five seconds apart: one replica is killed (SIGKILL) and another started;
+one is frozen for two leases (SIGSTOP, then SIGCONT), in the middle of a create, holding a tenant's lock on
+its new tasks, if it can be caught there within 12 seconds; every connection the replicas hold to the
+database is closed (`pg_terminate_backend`), once and then five times 150 ms apart; and one is sent SIGTERM
+while it runs tasks, and another started in its place.
+
+What it checks, and exits with 1 and each failure's task and times otherwise:
+
+- Every task a create was answered with is in the store, and an `Idempotency-Key` made one task, whatever
+  was tried again; a key sent again got its task's id with 200, or 422 with another body.
+- Every task ended, and nothing is left queued or running. One ended `succeeded`, `cancelled` only if a
+  cancel was asked for, or `error` with the scheduler's own text: that its replica stopped renewing its
+  lease, only for tasks of the replica that was killed or frozen, or whose claim or outcome met a cut of the
+  connections; that the service stopped while it ran, only for those of the replica sent SIGTERM, after
+  it was sent; or with the store's own error, only for a run whose writes failed through a cut for half a
+  lease.
+- No task was started twice, by one replica or two, and the replica that ran it is the one the store says
+  held it. A replica that lost its lease on a task stored nothing after another had ended it: no outcome,
+  and no event, by each replica's own record of when it asked its store to keep them.
+- A task's events have each seq once and none missing; a task that succeeded has all 20. A followed stream
+  gave, over all its reconnects, each stored event once and in order, then `done` with the task's status.
+- The usage ledger has one row for each ended task, with its status and what its run spent, and each
+  tenant's `GET /v1/usage` and `GET /v1/limits`, read through two replicas, come to what a count of its
+  tasks does.
+- A cancel answered 200 was of a task that never ran; a run whose cancel was answered 202 didn't go on to
+  succeed more than a round of renewals and a second later.
+- The caps, by the runners' own clocks: what is promised is a count in the store, so a run counts from its
+  runner's start to its end, or to when the store ended its task if that came first (a killed replica's
+  runs, and a frozen one's, whose slots are others' from then on), and never more than 24 of those were open
+  at once, nor more than 5 of a tenant's. A frozen replica's runs do go on beside the tasks that took their
+  slots, until it wakes and stops them: counted to their own ends, up to 39 ran at once and 10 of a
+  tenant's, and each was stopped within 10 ms of the replica waking (the check allows a lease).
+- No replica exited but as it was told to (the killed one by its signal, the others with 0), and none wrote
+  anything but its log's lines. Each one's `jig_service_store_errors_total` and
+  `jig_service_lease_errors_total` are printed: up to 9 writes of a replica's tried again around the cuts,
+  one or two given up on (a run's events aren't tried again while it is being stopped), and a round of
+  renewals that failed (in the one run whose logs were read for it, a round whose connection was cut).
+
+What it found, in 3 runs of 3 before the changes below and none of 14 after (11 as above, 3 with
+`leaseSeconds` 2):
+
+- The frozen replica, awake again, went on with runs whose tasks the others had ended, until its next round
+  of renewals found it held them no longer, and their events of those few milliseconds were stored: 2 to 16
+  events a run (six runs), on tasks that had ended, and in some of the runs streams had said `done` without
+  them. The store now keeps no event or approval for a task that has ended, a replica whose run's event
+  is refused stops the run there, and the end of a task whose lease ran out waits for a write of its events that is
+  under way, as that write waits for it (Scheduling, above).
+- When the replica froze in the middle of a create, that tenant's creates through the other replicas, and
+  its clients' retries of them, waited for the tenant's lock on a connection each, and soon held all ten
+  of a replica's pool: its round of renewals waited for a connection too, and its own tasks, of every
+  tenant, were ended as a gone replica's (8 of them, in the one run of the three that caught the replica
+  there). Now creates wait their turn in the replica and leave it two connections (Several replicas,
+  above).
+
+Nothing else failed: no cut of the connections lost a task or ended one, and neither a kill nor a SIGTERM
+left anything behind.
 
 ### Database size and upgrades
 
