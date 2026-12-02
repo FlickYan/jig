@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { type Client, type Listener, Pool, type PoolStats, redactUrl, type Row } from "./pg.ts";
+import { type Listener, Pool, type PoolStats, redactUrl, type Row } from "./pg.ts";
 import {
   type Answer,
   type Approval,
@@ -8,16 +8,15 @@ import {
   type ClaimTerms,
   type Changes,
   type Cap,
+  CAPS,
   COUNT_PENDING,
   COUNT_TASKS,
   type Counts,
   countsOf,
   type DatabasePool,
   ENDED,
-  expired,
   type Idempotency,
   IDEMPOTENCY_MS,
-  idempotent,
   type Given,
   isoDay,
   json,
@@ -171,6 +170,58 @@ const shifted = (sql: string, by: number) => sql.replace(/\$([2-9])/g, (_, n: st
 const STANDING = `SELECT (${USED.maxQueued}) AS queued, (SELECT count(*) FROM tasks WHERE tenant = $1 AND status = 'running') AS running,
   (${USED.tasksPerDay}) AS tasks_today, (${shifted(USED.usdPerDay, 2)}) AS usd_today, (${shifted(USED.usdPerMonth, 3)}) AS usd_this_month`;
 
+/** A sum of USD to the nanodollar, as roundUsd rounds it: the figure a refusal reports is the one the insert was decided by. */
+const nano = (usd: string) => `floor((${usd}) * 1e9 + 0.5) / 1e9`;
+/** The columns a create gives a task; the rest are their defaults. */
+const NEW_TASK = "id, tenant, prompt, spec, model, status, created";
+
+/**
+ * A create with an Idempotency-Key, after the tenant's lock is taken: the key's row ($1 the tenant, $2 the
+ * key) is deleted if it has run out (made at $3 or before) or its task is gone, so the key is free again,
+ * and what is left for the admission to find is a key that holds. Committed with a refusal too.
+ */
+const STALE_KEY = "DELETE FROM idempotency i WHERE tenant = $1 AND key = $2 AND (created <= $3 OR NOT EXISTS (SELECT 1 FROM tasks WHERE id = i.task))";
+
+/**
+ * A create, after the tenant's lock is taken (and STALE_KEY, with a key): the statement and its parameters.
+ * One statement, so one snapshot, and a statement of its own after the lock's, so it sees what the create
+ * before this one committed. It answers one row:
+ *  - `used`: what the tenant has used of each cap that is set, a column by the cap's name, as USED counts
+ *    it. Only those: the statement is planned under the lock, each time, and each count is work under it.
+ *  - `admitted`: the task, made if the tenant is under every one of them, or the row's task columns null.
+ *  - with a key, `replay`: the task the key made, if it holds, `replayed` its body's hash. No task is made
+ *    then, whatever the counts say: a retry of a create that was made isn't a new one for the queue or the
+ *    quotas. Else `kept` records the key with the task admitted. Not an upsert: a key already there would
+ *    be a fault in the above, and fails the create, task and all.
+ */
+function admission(tenant: string, id: string, { prompt, ...rest }: TaskSpec, caps: Caps, idem?: Idempotency): [string, unknown[]] {
+  const params: unknown[] = [tenant];
+  const $ = (value: unknown) => `$${params.push(value)}`;
+  /** One of USED's statements with its bounds, $2 on, as parameters of this one. */
+  const bound = (sql: string, ...bounds: unknown[]) => sql.replace(/\$([2-9])/g, (_, n: string) => $(bounds[Number(n) - 2]));
+  const { day, dayStart, nextDay, monthStart, nextMonth } = periods(caps.now);
+  const counts: Record<Cap, () => string> = {
+    maxQueued: () => `(${USED.maxQueued})`,
+    tasksPerDay: () => `(${bound(USED.tasksPerDay, dayStart, nextDay)})`,
+    usdPerDay: () => nano(bound(USED.usdPerDay, day)),
+    usdPerMonth: () => nano(bound(USED.usdPerMonth, isoDay(monthStart), isoDay(nextMonth))),
+  };
+  const set = CAPS.filter((cap) => caps[cap] !== undefined);
+  const used = `used AS (SELECT ${set.map((cap) => `${counts[cap]()} AS "${cap}"`).join(", ")})`;
+  const under = set.map((cap) => `"${cap}" < ${$(caps[cap])}::float8`);
+  // Created at the caps' `now`, the clock the quotas' days are read from, so it is counted on the day they say.
+  const now = $(caps.now);
+  const task = `SELECT ${$(id)}::text, $1::text, ${$(prompt)}::text, ${$(json(rest))}::json, ${$(rest.model ?? null)}::text, 'queued', ${now}::timestamptz FROM used`;
+  if (!idem) {
+    const admitted = `admitted AS (INSERT INTO tasks (${NEW_TASK}) ${task} WHERE ${under.join(" AND ") || "true"} RETURNING *)`;
+    return [`WITH ${used}, ${admitted} SELECT used.*, admitted.* FROM used LEFT JOIN admitted ON true`, params];
+  }
+  const replay = `replay AS (SELECT i.hash AS replayed, t.* FROM idempotency i JOIN tasks t ON t.id = i.task WHERE i.tenant = $1 AND i.key = ${$(idem.key)})`;
+  const admitted = `admitted AS (INSERT INTO tasks (${NEW_TASK}) ${task} WHERE ${[...under, "NOT EXISTS (TABLE replay)"].join(" AND ")} RETURNING *)`;
+  const kept = `kept AS (INSERT INTO idempotency (tenant, key, hash, task, created) SELECT $1, ${$(idem.key)}::text, ${$(idem.hash)}::text, id, ${now} FROM admitted)`;
+  return [`WITH ${replay}, ${used}, ${admitted}, ${kept} SELECT used.*, task.* FROM used LEFT JOIN (TABLE replay UNION ALL SELECT NULL, * FROM admitted) task ON true`, params];
+}
+
 /**
  * A claim, after the claims' lock is taken: the running tasks counted, and the tenant's ($1) oldest queued
  * task made running if fewer run than the service's cap ($4) and fewer of the tenant's than its own ($5).
@@ -274,41 +325,27 @@ export class PostgresStore implements Store {
   createTask(tenant: string, spec: TaskSpec): Promise<Task>;
   createTask(tenant: string, spec: TaskSpec, caps: Caps, idem?: Idempotency): Promise<Task | Refusal | Replay>;
   async createTask(tenant: string, spec: TaskSpec, caps?: Caps, idem?: Idempotency): Promise<Task | Refusal | Replay> {
-    const { prompt, ...rest } = spec;
-    // With caps, created at their `now`, the clock the quotas' days are read from, so it is counted on the
-    // day they say; without, at the database's.
-    const insert = async (db: Client) => {
-      const { rows } = await db.query("INSERT INTO tasks (id, tenant, prompt, spec, model, status, created) VALUES ($1, $2, $3, $4, $5, 'queued', coalesce($6, now())) RETURNING *", [newTaskId(this.region), tenant, prompt, json(rest), spec.model ?? null, caps?.now ?? null]);
+    if (!caps) {
+      // No caps, so no clock of theirs: created at the database's.
+      const { prompt, ...rest } = spec;
+      const { rows } = await this.pool.query(`INSERT INTO tasks (${NEW_TASK}) VALUES ($1, $2, $3, $4, $5, 'queued', now()) RETURNING *`, [newTaskId(this.region), tenant, prompt, json(rest), spec.model ?? null]);
       return toTask(rows[0]);
-    };
-    if (!caps) return insert(this.pool);
-    return this.pool.transaction(async (db) => {
-      // Held to the transaction's end, so the counts and the insert are one replica's at a time, for this
-      // tenant; each count is a statement of its own, which sees what the last insert committed.
-      await db.query(`SELECT pg_advisory_xact_lock(${CREATE_LOCK}, hashtext($1))`, [tenant]);
-      if (idem) {
-        // Under the tenant's lock, so two creates with one key can't both find it unused.
-        const [row] = (await db.query(idempotent("$1", "$2"), [tenant, idem.key])).rows;
-        // Before the caps: a retry of a create that was made isn't a new task for the queue or the quotas.
-        if (row && row.id !== null && !expired(row.idem_created as Date, caps.now)) return { replay: toTask(row), same: row.idem_hash === idem.hash };
-        // Run out, or its task is gone: the key is free again.
-        if (row) await db.query("DELETE FROM idempotency WHERE tenant = $1 AND key = $2", [tenant, idem.key]);
-      }
-      const { day, dayStart, nextDay, monthStart, nextMonth } = periods(caps.now);
-      const one = async (sql: string, ...params: unknown[]) => Number(Object.values((await db.query(sql, [tenant, ...params])).rows[0])[0]);
-      const used = {
-        maxQueued: caps.maxQueued === undefined ? 0 : await one(USED.maxQueued),
-        tasksPerDay: caps.tasksPerDay === undefined ? 0 : await one(USED.tasksPerDay, dayStart, nextDay),
-        usdPerDay: caps.usdPerDay === undefined ? 0 : await one(USED.usdPerDay, day),
-        usdPerMonth: caps.usdPerMonth === undefined ? 0 : await one(USED.usdPerMonth, isoDay(monthStart), isoDay(nextMonth)),
-      };
-      const refused = refusal(caps, (cap) => used[cap]);
-      if (refused) return refused;
-      const task = await insert(db);
-      // Not an upsert: a key already there would be a fault in the above, and fails the create, task and all.
-      if (idem) await db.query("INSERT INTO idempotency (tenant, key, hash, task, created) VALUES ($1, $2, $3, $4, $5)", [tenant, idem.key, idem.hash, task.id, caps.now]);
-      return task;
-    });
+    }
+    // The tenant's lock is held to the transaction's end, so the counts and the insert are one replica's at
+    // a time, for this tenant. The statements are sent together and the server commits after the last
+    // without waiting for this process, as a claim's are: made a statement at a time (the lock, the key,
+    // each count, the insert, the key's, the commit), a create held the lock through each of its replica's
+    // turns to read a reply, and every other create of the tenant's, on any replica, waited for those.
+    const statements: [string, unknown[]][] = [[`SELECT pg_advisory_xact_lock(${CREATE_LOCK}, hashtext($1))`, [tenant]]];
+    if (idem) statements.push([STALE_KEY, [tenant, idem.key, new Date(caps.now.getTime() - IDEMPOTENCY_MS)]]);
+    statements.push(admission(tenant, newTaskId(this.region), spec, caps, idem));
+    const [row] = (await this.pool.together(statements)).at(-1)!.rows;
+    if (idem && row.replayed !== null) return { replay: toTask(row), same: row.replayed === idem.hash };
+    if (row.id !== null) return toTask(row);
+    // No task: the tenant is at a cap, and the row has what was counted of each.
+    const refused = refusal(caps, (cap) => Number(row[cap]));
+    if (!refused) throw new Error("The database made no task, and counted the tenant at none of its caps");
+    return refused;
   }
 
   async task(id: string): Promise<Task | undefined> {

@@ -8,7 +8,7 @@ import { afterEach, describe, it } from "node:test";
 import { TLSSocket } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { Connection, parseUrl, Pool, redactUrl, Scram } from "../server/pg.ts";
-import { openStore, type Store, type Task } from "../server/store.ts";
+import { IDEMPOTENCY_MS, openStore, type Store, type Task } from "../server/store.ts";
 import { dropPostgresDatabases, NO_POSTGRES, POSTGRES_URL, postgresDatabase } from "./postgres.ts";
 
 // The Postgres client (server/pg.ts): SCRAM against RFC 7677's example, the other logins and TLS against a
@@ -20,6 +20,9 @@ afterEach(async () => {
   for (const close of closers.splice(0).reverse()) await close();
   await dropPostgresDatabases();
 });
+
+/** A spec as the API hands the store one. */
+const SPEC = { prompt: "x", maxSteps: 5, timeLimit: 60, model: "deepseek-flash" };
 
 /** A pool closed after the test. */
 function pool(url: string, options?: ConstructorParameters<typeof Pool>[1]): Pool {
@@ -385,7 +388,7 @@ describe("the Postgres client, on a real Postgres", { skip: NO_POSTGRES }, () =>
     await until(async () => (await admin.query("SELECT count(*) AS n FROM pg_stat_activity WHERE query LIKE $1 AND state = 'active' AND pid <> pg_backend_pid()", [`%${mark}%`])).rows[0].n === 0, "the server to stop the query");
   });
 
-  it("has the server end a transaction left idle, so a replica that froze holding a tenant's lock on its creates lets it go", async () => {
+  it("has the server end a transaction left idle, so a replica that froze in the middle of one lets its locks go", async () => {
     assert.equal((await pool(url).query("SHOW idle_in_transaction_session_timeout")).rows[0].idle_in_transaction_session_timeout, "1min");
     const key = randomInt(2 ** 40);
     const frozen = pool(url, { idleInTransactionMs: 500 });
@@ -469,6 +472,162 @@ describe("the Postgres store, on a real Postgres", { skip: NO_POSTGRES }, () => 
       assert.equal(claimed, undefined, `round ${round}: after ${Date.now() - began} ms`);
       other.kill("SIGCONT");
     }
+  });
+
+  it("lets the others create a tenant's tasks while a replica is frozen in the middle of its own creates", async () => {
+    const url = await postgresDatabase();
+    const store = await openStore(url);
+    closers.push(() => store.close());
+    await store.putTenant({ id: "acme", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+    // Another replica, a process of its own, that creates acme's tasks without a pause, every cap counted
+    // and every other one with an Idempotency-Key: each takes the tenant's lock, counts, inserts and commits.
+    const creating = `import { PostgresStore } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "server", "store-pg.ts")).href)};
+      const store = await PostgresStore.open(process.argv[1]);
+      console.log("creating");
+      const caps = { maxQueued: 1e6, tasksPerDay: 1e6, usdPerDay: 1e6, usdPerMonth: 1e6 };
+      for (let n = 0; ; n++) await store.createTask("acme", { prompt: "x", maxSteps: 5, timeLimit: 60, model: "m" }, { ...caps, now: new Date() }, n % 2 ? { key: "frozen-" + n, hash: "h" } : undefined);`;
+    const other = spawn(process.execPath, ["--input-type=module", "-e", creating, url], { stdio: ["ignore", "pipe", "inherit"] });
+    closers.push(() => other.kill("SIGKILL"));
+    let printed = "";
+    other.stdout!.on("data", (chunk) => (printed += chunk));
+    await until(() => printed.includes("creating"), "the other replica to create");
+    // Frozen wherever it is in a create, twenty times over: it never holds the tenant's lock then, as the
+    // server ends each create it was sent without waiting for it. (A create made a statement at a time held
+    // the lock through each of its replica's turns, so most of the time, and until the server ended the
+    // idle session, a minute later.)
+    for (let round = 0; round < 20; round++) {
+      await new Promise((done) => setTimeout(done, 10 + randomInt(10)));
+      other.kill("SIGSTOP");
+      const began = Date.now();
+      const idem = round % 2 ? { key: `mine-${round}`, hash: "h" } : undefined;
+      const created = await Promise.race([store.createTask("acme", SPEC, { maxQueued: 1e6, tasksPerDay: 1e6, now: new Date() }, idem), new Promise<"held up">((done) => setTimeout(done, 3000, "held up").unref())]);
+      assert.equal(typeof created === "object" && "id" in created && created.status, "queued", `round ${round}: after ${Date.now() - began} ms`);
+      other.kill("SIGCONT");
+    }
+  });
+
+  it("refuses a create at the first cap the tenant is at, with what it has used of it, and makes the task under them all", async () => {
+    const url = await postgresDatabase();
+    const store = await openStore(url);
+    closers.push(() => store.close());
+    const db = pool(url);
+    await store.putTenant({ id: "acme", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+    await store.putTenant({ id: "bolt", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+    // The ledger's day is the database's when a task ends, so the tasks are made by the clock too.
+    const now = new Date();
+    // Five of acme's tasks today: two ended, having spent 0.1 and 0.2, three queued. One of bolt's, which counts for none of it.
+    for (let n = 0; n < 5; n++) await store.createTask("acme", SPEC, { now });
+    await store.createTask("bolt", SPEC, { now });
+    for (const cost of [0.1, 0.2]) {
+      const claimed = (await store.claim("acme", { owner: "r1", leaseMs: 60_000, concurrency: 9, tenantConcurrency: 9 })) as Task;
+      await store.finish(claimed.id, "r1", { status: "succeeded", exitCode: 0, stop: "done", error: null, stats: null, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, cost });
+    }
+    const count = async (table: string) => Number((await db.query(`SELECT count(*) AS n FROM ${table}`)).rows[0].n);
+    // At all four: the first in the order maxQueued, tasksPerDay, usdPerDay, usdPerMonth, then the next as each is lifted.
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, maxQueued: 3, tasksPerDay: 5, usdPerDay: 0.3, usdPerMonth: 0.3 }), { quota: "maxQueued", limit: 3, used: 3 });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, maxQueued: 4, tasksPerDay: 5, usdPerDay: 0.3, usdPerMonth: 0.3 }), { quota: "tasksPerDay", limit: 5, used: 5 });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, tasksPerDay: 2, usdPerDay: 0.3, usdPerMonth: 0.3 }), { quota: "tasksPerDay", limit: 2, used: 5 });
+    // 0.1 + 0.2 is 0.30000000000000004 as the ledger sums it: used is that to the nanodollar, and 0.3 is reached.
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, maxQueued: 4, tasksPerDay: 6, usdPerDay: 0.3, usdPerMonth: 0.3 }), { quota: "usdPerDay", limit: 0.3, used: 0.3 });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, usdPerDay: 0.25, usdPerMonth: 0.1 }), { quota: "usdPerDay", limit: 0.25, used: 0.3 });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, maxQueued: 4, tasksPerDay: 6, usdPerDay: 0.300000001, usdPerMonth: 0.3 }), { quota: "usdPerMonth", limit: 0.3, used: 0.3 });
+    // A refusal makes no task, and records no key.
+    assert.deepEqual(await store.createTask("acme", SPEC, { now, maxQueued: 3 }, { key: "refused", hash: "h" }), { quota: "maxQueued", limit: 3, used: 3 });
+    assert.deepEqual([await count("tasks"), await count("idempotency")], [6, 0]);
+    // Another day, another month: only the queue is as full as it was.
+    const later = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 2));
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: later, maxQueued: 3, tasksPerDay: 1, usdPerDay: 0.1, usdPerMonth: 0.1 }), { quota: "maxQueued", limit: 3, used: 3 });
+    // Under every cap: the task, as its row has it, made at the caps' time.
+    for (const idem of [undefined, { key: "made", hash: "h" }]) {
+      const made = (await store.createTask("acme", { ...SPEC, prompt: "the one made" }, { now: later, maxQueued: 5, tasksPerDay: 3, usdPerDay: 0.1, usdPerMonth: 0.1 }, idem)) as Task;
+      assert.deepEqual(made, await store.task(made.id));
+      assert.deepEqual([made.tenant, made.status, made.created, made.spec], ["acme", "queued", later.toISOString(), { ...SPEC, prompt: "the one made" }]);
+    }
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: later, maxQueued: 5, tasksPerDay: 3 }), { quota: "maxQueued", limit: 5, used: 5 });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: later, maxQueued: 6, tasksPerDay: 2 }), { quota: "tasksPerDay", limit: 2, used: 2 });
+    assert.deepEqual((await db.query("SELECT key, hash, created FROM idempotency")).rows.map((row) => [row.key, row.hash, (row.created as Date).toISOString()]), [["made", "h", later.toISOString()]]);
+  });
+
+  it("answers a create whose Idempotency-Key holds with the key's task, before the caps, and lets a key that ran out make another", async () => {
+    const url = await postgresDatabase();
+    const store = await openStore(url);
+    closers.push(() => store.close());
+    const db = pool(url);
+    await store.putTenant({ id: "acme", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+    await store.putTenant({ id: "bolt", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+    const now = new Date("2031-03-04T05:06:07.890Z");
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    const keys = async () => (await db.query("SELECT tenant, key, hash, task FROM idempotency ORDER BY tenant, key")).rows.map((row) => [row.tenant, row.key, row.hash, row.task]);
+    const first = (await store.createTask("acme", SPEC, { now, maxQueued: 1, tasksPerDay: 1 }, { key: "K", hash: "one" })) as Task;
+    assert.equal(first.status, "queued");
+    assert.deepEqual(await keys(), [["acme", "K", "one", first.id]]);
+    // The tenant is at both caps now: the key's replays are answered all the same, with the task as it is, the same body or another.
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(1000), maxQueued: 1, tasksPerDay: 1 }, { key: "K", hash: "one" }), { replay: first, same: true });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(1000), maxQueued: 1, tasksPerDay: 1 }, { key: "K", hash: "two" }), { replay: first, same: false });
+    // Another key, or none, is a new task, and refused; another tenant's same key is its own.
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(1000), maxQueued: 1, tasksPerDay: 1 }, { key: "L", hash: "one" }), { quota: "maxQueued", limit: 1, used: 1 });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(1000), maxQueued: 1, tasksPerDay: 1 }), { quota: "maxQueued", limit: 1, used: 1 });
+    const theirs = (await store.createTask("bolt", SPEC, { now, maxQueued: 1 }, { key: "K", hash: "one" })) as Task;
+    assert.notEqual(theirs.id, first.id);
+    assert.deepEqual(await keys(), [["acme", "K", "one", first.id], ["bolt", "K", "one", theirs.id]]);
+    // A millisecond short of 24 hours it holds; at 24 hours it has run out, and the create is one like any
+    // other: refused at a cap, the key then free and recorded for no task, or made, the key now its task's.
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(IDEMPOTENCY_MS - 1), maxQueued: 1 }, { key: "K", hash: "two" }), { replay: first, same: false });
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(IDEMPOTENCY_MS), maxQueued: 1 }, { key: "K", hash: "two" }), { quota: "maxQueued", limit: 1, used: 1 });
+    assert.deepEqual(await keys(), [["bolt", "K", "one", theirs.id]]);
+    const second = (await store.createTask("acme", SPEC, { now: at(IDEMPOTENCY_MS), maxQueued: 2 }, { key: "K", hash: "two" })) as Task;
+    assert.notEqual(second.id, first.id);
+    assert.deepEqual(await store.createTask("acme", SPEC, { now: at(IDEMPOTENCY_MS + 1), maxQueued: 2 }, { key: "K", hash: "two" }), { replay: second, same: true });
+    assert.deepEqual(await keys(), [["acme", "K", "two", second.id], ["bolt", "K", "one", theirs.id]]);
+    // A key whose task's row is gone is as one never used.
+    await db.query("DELETE FROM tasks WHERE id = $1", [second.id]);
+    const third = (await store.createTask("acme", SPEC, { now: at(IDEMPOTENCY_MS + 2), maxQueued: 2 }, { key: "K", hash: "three" })) as Task;
+    assert.deepEqual([third.status, await keys()], ["queued", [["acme", "K", "three", third.id], ["bolt", "K", "one", theirs.id]]]);
+    assert.deepEqual((await store.tasks("acme")).map((task) => task.id), [third.id, first.id]);
+  });
+
+  for (const cap of ["maxQueued", "tasksPerDay"] as const) {
+    it(`admits a tenant's last task under ${cap} once, of the creates two replicas make at once`, async () => {
+      const url = await postgresDatabase();
+      const [one, two] = [await openStore(url), await openStore(url)];
+      closers.push(() => one.close(), () => two.close());
+      await one.putTenant({ id: "acme", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+      const now = new Date();
+      for (let n = 0; n < 4; n++) await one.createTask("acme", SPEC, { now });
+      // One slot left, and sixteen creates for it through two replicas, some with a key of their own.
+      const race = (limit: number, round: string) =>
+        Promise.all(Array.from({ length: 16 }, (_, n) => (n % 2 ? one : two).createTask("acme", SPEC, { now, [cap]: limit }, n % 4 < 2 ? { key: `${round}-${n}`, hash: "h" } : undefined)));
+      const last = await race(5, "last");
+      assert.equal(last.filter((made) => "id" in made).length, 1, JSON.stringify(last));
+      assert.deepEqual(last.filter((made) => !("id" in made)), Array.from({ length: 15 }, () => ({ quota: cap, limit: 5, used: 5 })));
+      // Four more slots, and sixteen again: four are made, and the rest are told the cap was reached.
+      const more = await race(9, "more");
+      assert.equal(more.filter((made) => "id" in made).length, 4, JSON.stringify(more));
+      assert.deepEqual(more.filter((made) => !("id" in made)), Array.from({ length: 12 }, () => ({ quota: cap, limit: 9, used: 9 })));
+      assert.equal((await one.standing("acme", now)).queued, 9);
+      // Only the creates that made a task recorded their key.
+      const made = [...last, ...more].filter((task): task is Task => "id" in task).map((task) => task.id);
+      const kept = (await pool(url).query("SELECT task FROM idempotency")).rows.map((row) => String(row.task));
+      assert.ok(kept.every((id) => made.includes(id)) && new Set(kept).size === kept.length, JSON.stringify(kept));
+    });
+  }
+
+  it("makes one task of the creates two replicas make at once with one Idempotency-Key, and answers the others with it", async () => {
+    const url = await postgresDatabase();
+    const [one, two] = [await openStore(url), await openStore(url)];
+    closers.push(() => one.close(), () => two.close());
+    await one.putTenant({ id: "acme", limits: { concurrency: 2, maxSteps: 5, timeLimit: 60, budgetUsd: null } }, []);
+    const now = new Date();
+    const all = await Promise.all(Array.from({ length: 16 }, (_, n) => (n % 2 ? one : two).createTask("acme", SPEC, { now, maxQueued: 1 }, { key: "K", hash: n % 4 < 2 ? "h" : "another" })));
+    const [made] = all.filter((task): task is Task => "id" in task);
+    assert.equal(all.filter((task) => "id" in task).length, 1, JSON.stringify(all));
+    // The fifteen others are replays, though the queue is full; `same` by the body of the one that was made.
+    const hash = String((await pool(url).query("SELECT hash FROM idempotency")).rows[0].hash);
+    const replays = all.filter((task): task is { replay: Task; same: boolean } => "replay" in task);
+    assert.equal(replays.length, 15, JSON.stringify(all));
+    assert.ok(replays.every((replay) => replay.replay.id === made.id));
+    assert.equal(replays.filter((replay) => replay.same).length, 7);
+    assert.deepEqual(all.map((task) => ("replay" in task ? task.same : "made")), all.map((task, n) => ("replay" in task ? (n % 4 < 2 ? "h" : "another") === hash : "made")));
   });
 
   it("claims what the caps leave through two replicas at once: each tenant's oldest, each once, or why none", async () => {
