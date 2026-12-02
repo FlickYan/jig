@@ -1639,12 +1639,12 @@ clients all in one process, 2,000 tasks, 64 running at a time (`concurrency` is 
 
 | | SQLite | Postgres | Postgres, two replicas |
 |---|---|---|---|
-| tasks made a second, none running (p99) | 1,690 (130 ms) | 630 (78 ms) | 720 (61 ms) |
-| tasks made a second while the others run (p99) | 1,640 (108 ms) | 670 (72 ms) | 600 (79 ms) |
-| tasks run to their end a second | 261 | 201 | 209 |
-| events stored a second | 5,200 | 4,000 | 4,200 |
-| `GET /v1/tasks/:id` a second (p99) | 3,100 (18 ms) | 3,300 (16 ms) | 3,600 (22 ms) |
-| a list of 100 a second (p99) | 940 (49 ms) | 1,060 (39 ms) | 1,310 (29 ms) |
+| tasks made a second, none running (p99) | 1,840 (121 ms) | 950 (99 ms) | 1,210 (45 ms) |
+| tasks made a second while the others run (p99) | 1,730 (109 ms) | 870 (61 ms) | 690 (81 ms) |
+| tasks run to their end a second | 267 | 252 | 242 |
+| events stored a second | 5,300 | 5,000 | 4,800 |
+| `GET /v1/tasks/:id` a second (p99) | 2,900 (22 ms) | 2,700 (22 ms) | 2,600 (17 ms) |
+| a list of 100 a second (p99) | 1,020 (44 ms) | 1,090 (38 ms) | 1,180 (31 ms) |
 
 (Each number is the median of three runs of the code as it is now, on that machine with nothing else at
 work; the befores and afters told below were measured as each change was made, some of them beside other
