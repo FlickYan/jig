@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { type Config, type Service, startService } from "../server/api.ts";
 import { createLog } from "../server/log.ts";
 import { Pool } from "../server/pg.ts";
-import { type Leftover, type RunHandle, type Runner, taskFolders } from "../server/runner.ts";
+import { type JigEvent, type Leftover, type RunHandle, type Runner, taskFolders } from "../server/runner.ts";
 import { DockerRunner } from "../server/runners/docker.ts";
 import { LocalRunner } from "../server/runners/local.ts";
 import { Scheduler } from "../server/scheduler.ts";
@@ -271,6 +271,24 @@ describe("replicas purging tasks on one Postgres", { skip: NO_POSTGRES }, () => 
     return { one, other, db };
   }
 
+  /** A transaction of the test's own on `db`, held open until `commit` is called. */
+  const held = async (db: Pool, begin: (client: Parameters<Parameters<Pool["transaction"]>[0]>[0]) => Promise<unknown>) => {
+    let commit!: () => void;
+    const go = new Promise<void>((done) => (commit = done));
+    let began!: () => void;
+    const ready = new Promise<void>((done) => (began = done));
+    const done = db.transaction(async (client) => {
+      await begin(client);
+      began();
+      await go;
+    });
+    await ready;
+    // Let go after a test that failed too, or the pool's close would wait for it.
+    opened.push(() => (commit(), done));
+    return { commit: () => (commit(), done) };
+  };
+  const pending = async (promise: Promise<unknown>) => await Promise.race([promise.then(() => false), sleep(200).then(() => true)]);
+
   it("purge each old task once between them, a batch at a time", async () => {
     const { one, other, db } = await two();
     for (let i = 0; i < 100; i++) {
@@ -305,27 +323,9 @@ describe("replicas purging tasks on one Postgres", { skip: NO_POSTGRES }, () => 
       return id;
     };
     const events = async (id: string) => Number((await db.query("SELECT count(*) AS n FROM events WHERE task = $1", [id])).rows[0].n);
-    /** A transaction of the test's own, held open until `commit` is called. */
-    const held = async (begin: (client: Parameters<Parameters<Pool["transaction"]>[0]>[0]) => Promise<unknown>) => {
-      let commit!: () => void;
-      const go = new Promise<void>((done) => (commit = done));
-      let began!: () => void;
-      const ready = new Promise<void>((done) => (began = done));
-      const done = db.transaction(async (client) => {
-        await begin(client);
-        began();
-        await go;
-      });
-      await ready;
-      // Let go after a test that failed too, or the pool's close would wait for it.
-      opened.push(() => (commit(), done));
-      return { commit: () => (commit(), done) };
-    };
-    const pending = async (promise: Promise<unknown>) => (await Promise.race([promise.then(() => false), sleep(200).then(() => true)]));
-
     // An event being written as the purge comes: the purge waits for it, then deletes it with the rest.
     const first = await ended();
-    const writing = await held(async (client) => {
+    const writing = await held(db, async (client) => {
       await client.query("SELECT id FROM tasks WHERE id = $1 AND purged IS NULL FOR KEY SHARE", [first]);
       await client.query("INSERT INTO events (task, seq, json) VALUES ($1, 1, '{}')", [first]);
     });
@@ -335,16 +335,12 @@ describe("replicas purging tasks on one Postgres", { skip: NO_POSTGRES }, () => 
     assert.equal((await purge)!.first, true);
     assert.equal(await events(first), 0);
 
-    // A purge under way as the event comes: its write waits for the purge, then stores nothing.
+    // An event that comes after: the task has ended, so nothing is stored, with the purge still to come or done.
     const second = await ended();
-    const purging = await held(async (client) => {
-      await client.query("SELECT spec FROM tasks WHERE id = $1 FOR UPDATE", [second]);
-      await client.query("UPDATE tasks SET purged = now() WHERE id = $1", [second]);
-    });
-    const [event, approval] = [one.addEvent(second, 1, text(1)), one.addApproval(second, { id: "ap_1", step: 1, tool: "bash", description: "rm" })];
-    assert.deepEqual([await pending(event), await pending(approval)], [true, true]);
-    await purging.commit();
-    assert.deepEqual([await event, await approval], [undefined, undefined]);
+    const late = async () => [await one.addEvent(second, 1, text(1)), await one.addApproval(second, { id: "ap_1", step: 1, tool: "bash", description: "rm" })];
+    assert.deepEqual(await late(), [false, undefined]);
+    assert.equal((await other.purge(second))!.first, true);
+    assert.deepEqual(await late(), [false, undefined]);
     assert.deepEqual([await events(second), await one.approvals(second)], [0, []]);
   });
 
@@ -375,6 +371,156 @@ describe("replicas purging tasks on one Postgres", { skip: NO_POSTGRES }, () => 
     await open;
     await event;
     assert.equal((await one.events(id)).length, 1);
+  });
+
+  // A replica frozen (SIGSTOP, a long pause) or cut off for longer than a lease comes back to tasks another
+  // has ended, and goes on with their runs until its next round of renewals: bench/service-chaos.ts found
+  // their events stored after the end, which the streams had said done before.
+  it("store nothing more of a run whose task another ended, its lease run out", async () => {
+    const { one, other, db } = await two();
+    const { id } = await one.createTask("a", QUIET);
+    await one.claim("a", { ...TERMS, leaseMs: 1 });
+    assert.equal(await one.addEvent(id, 1, text(1)), true);
+    // Again, as after a reply that was lost: kept once, and the task still takes them.
+    assert.equal(await one.addEvent(id, 1, text(1)), true);
+    await sleep(20);
+    assert.deepEqual(await other.expire("its replica is gone"), [id]);
+    assert.equal(await one.addEvent(id, 2, text(2)), false);
+    assert.equal(await one.addEvent(id, 1, text(1)), false);
+    assert.equal(await one.addApproval(id, { id: "ap_1", step: 2, tool: "bash", description: "rm" }), undefined);
+    assert.equal(await one.finish(id, "r1", OUTCOME), false);
+    assert.deepEqual((await one.events(id)).map(({ seq }) => seq), [1]);
+    assert.deepEqual(await one.approvals(id), []);
+    const task = (await one.task(id))!;
+    assert.deepEqual([task.status, task.error], ["error", "its replica is gone"]);
+    assert.deepEqual((await db.query("SELECT status, input FROM usage WHERE task = $1", [id])).rows, [{ status: "error", input: 0 }]);
+    assert.equal(await one.addEvent("task_none", 1, text(1)), false);
+  });
+
+  it("have a run's event that is being written and the end of its task by another wait for each other", async () => {
+    const { one, other, db } = await two();
+    const lapsed = async () => {
+      const { id } = await one.createTask("a", QUIET);
+      await one.claim("a", { ...TERMS, leaseMs: 1 });
+      await one.addEvent(id, 1, text(1));
+      await sleep(20);
+      return id;
+    };
+    const seqs = async (id: string) => (await one.events(id)).map(({ seq }) => seq);
+
+    // The event first, as the store writes it: the end waits for it, so the task ends with it stored.
+    const first = await lapsed();
+    const writing = await held(db, async (client) => {
+      await client.query("SELECT id FROM tasks WHERE id = $1 AND ended IS NULL FOR KEY SHARE", [first]);
+      await client.query("INSERT INTO events (task, seq, json) VALUES ($1, 2, '{}')", [first]);
+    });
+    const end = other.expire("its replica is gone");
+    assert.equal(await pending(end), true);
+    await writing.commit();
+    assert.deepEqual(await end, [first]);
+    assert.deepEqual(await seqs(first), [1, 2]);
+
+    // The end first, as another replica's round makes it: the event waits for it, and then isn't stored.
+    const second = await lapsed();
+    const ending = await held(db, async (client) => {
+      await client.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [second]);
+      await client.query("UPDATE tasks SET status = 'error', ended = now() WHERE id = $1", [second]);
+    });
+    const [event, approval] = [one.addEvent(second, 2, text(2)), one.addApproval(second, { id: "ap_1", step: 2, tool: "bash", description: "rm" })];
+    assert.deepEqual([await pending(event), await pending(approval)], [true, true]);
+    await ending.commit();
+    assert.deepEqual([await event, await approval], [false, undefined]);
+    assert.deepEqual([await seqs(second), await one.approvals(second)], [[1], []]);
+  });
+});
+
+// A replica that freezes (SIGSTOP, a long pause) in the middle of a create holds its tenant's lock on new
+// tasks until it wakes or the database ends its transaction: bench/service-chaos.ts found another replica's
+// pool filled by that tenant's creates waiting for the lock, and its own tasks ended as a gone replica's
+// once it couldn't renew their leases. A session of the test's holds the lock as the frozen replica does.
+describe("a replica beside one that froze in the middle of a create, on Postgres", { skip: NO_POSTGRES }, () => {
+  const TERMS = { owner: "r1", leaseMs: 60_000, concurrency: 200, tenantConcurrency: 200 };
+  const prompt = (n: number) => ({ ...QUIET, prompt: `task ${n}` });
+
+  /** A store with a pool of `max` on a new database, tenants "a" to "e", and the locks of `locked` held until `release`. */
+  async function beside(acquireTimeoutMs: number, locked = ["a"], max = 4): Promise<{ store: Store; release: () => Promise<void> }> {
+    const url = await postgresDatabase();
+    const store = await openStore(url, { pool: { max, acquireTimeoutMs } });
+    const db = new Pool(url);
+    opened.push(() => store.close(), () => db.close());
+    for (const id of ["a", "b", "c", "d", "e"]) await store.putTenant({ id, limits: { ...LIMITS, concurrency: 200 } }, []);
+    let commit!: () => void;
+    const go = new Promise<void>((done) => (commit = done));
+    let began!: () => void;
+    const ready = new Promise<void>((done) => (began = done));
+    const held = db.transaction(async (client) => {
+      // server/store-pg.ts's CREATE_LOCK, and the tenant.
+      for (const tenant of locked) await client.query("SELECT pg_advisory_xact_lock(7366, hashtext($1))", [tenant]);
+      began();
+      await go;
+    });
+    await ready;
+    // Let go after a test that failed too, before the store is closed: its creates wait for the lock.
+    opened.push(() => (commit(), held));
+    return { store, release: () => (commit(), held) };
+  }
+  const soon = <T>(promise: Promise<T>) => Promise.race([promise, sleep(2000).then(() => "waited" as const)]);
+
+  // Two of a tenant's creates are in the database at a time, one where two would be all the creates' share
+  // of a small pool.
+  for (const [max, waiting] of [[4, 1], [6, 2]]) {
+    it(`renews its leases, stores its runs' events and outcomes and makes the other tenants' tasks meanwhile, with a pool of ${max}`, async () => {
+      const { store, release } = await beside(10_000, ["a"], max);
+      const { id } = (await store.createTask("b", QUIET, { now: new Date() })) as Task;
+      await store.claim("b", TERMS);
+      // More of the tenant's creates than the pool has connections, as its clients' retries soon make them.
+      const creates = Array.from({ length: 12 }, (_, n) => store.createTask("a", prompt(n), { now: new Date() }));
+      await until(async () => store.poolStats!().open - store.poolStats!().idle === waiting || undefined, "the tenant's creates to wait for its lock");
+      await sleep(200);
+      // They wait for the lock, and no query for a connection.
+      assert.deepEqual([store.poolStats!().open - store.poolStats!().idle, store.poolStats!().waiting], [waiting, 0]);
+      assert.deepEqual(await soon(store.renew([id], "r1", 60_000)), [{ id, cancel: false }]);
+      assert.equal(await soon(store.addEvent(id, 1, { v: 1, seq: 1, ts: "", type: "text", text: "said" })), true);
+      const other = await soon(store.createTask("b", QUIET, { now: new Date() }));
+      assert.ok(other !== "waited" && "id" in other);
+      assert.equal(await soon(store.finish(id, "r1", { status: "succeeded", exitCode: 0, stop: "end_turn", error: null, stats: null, usage: null, cost: null })), true);
+      // Let go, each of the tenant's creates is made: in the order they came, where one at a time asks the
+      // database for the lock (two ask on two connections, and it gives the lock to the first it hears).
+      await release();
+      const made = (await Promise.all(creates)) as Task[];
+      const prompts = (await store.tasks("a", { prompts: true })).map((task) => task.spec.prompt);
+      const all = made.map((_, n) => `task ${n}`).reverse();
+      if (waiting === 1) assert.deepEqual(prompts, all);
+      else assert.deepEqual([...prompts].sort(), [...all].sort());
+    });
+  }
+
+  // The frozen replica was in the middle of several tenants' creates: as many as this one's pool has connections.
+  it("keeps two of its connections from the creates of all the tenants together", async () => {
+    const { store, release } = await beside(10_000, ["a", "c", "d", "e"]);
+    const { id } = (await store.createTask("b", QUIET, { now: new Date() })) as Task;
+    await store.claim("b", TERMS);
+    const creates = ["a", "c", "d", "e"].map((tenant) => store.createTask(tenant, prompt(0), { now: new Date() }));
+    await until(async () => store.poolStats!().open - store.poolStats!().idle === 2 || undefined, "two creates to wait for their tenants' locks");
+    await sleep(200);
+    assert.deepEqual([store.poolStats!().open - store.poolStats!().idle, store.poolStats!().waiting], [2, 0]);
+    assert.deepEqual(await soon(store.renew([id], "r1", 60_000)), [{ id, cancel: false }]);
+    assert.equal(await soon(store.addEvent(id, 1, { v: 1, seq: 1, ts: "", type: "text", text: "said" })), true);
+    assert.equal(await soon(store.finish(id, "r1", { status: "succeeded", exitCode: 0, stop: "end_turn", error: null, stats: null, usage: null, cost: null })), true);
+    await release();
+    assert.deepEqual(((await Promise.all(creates)) as Task[]).map((task) => task.tenant), ["a", "c", "d", "e"]);
+  });
+
+  it("fails the tenant's creates that wait their turn for as long as a query waits for a connection", async () => {
+    const { store, release } = await beside(300);
+    const creates = Array.from({ length: 3 }, (_, n) => store.createTask("a", prompt(n), { now: new Date() }));
+    const [, second, third] = await Promise.allSettled(creates.map((create, n) => (n ? create : undefined)));
+    for (const late of [second, third]) assert.match(String(late.status === "rejected" && late.reason), /the creates before this one \(tenant a\) weren't over within 300 ms/);
+    await release();
+    assert.equal(((await creates[0]) as Task).spec.prompt, "task 0");
+    // The turns are the next creates' again.
+    assert.equal(((await store.createTask("a", prompt(3), { now: new Date() })) as Task).spec.prompt, "task 3");
+    assert.deepEqual((await store.tasks("a", { prompts: true })).map((task) => task.spec.prompt), ["task 3", "task 0"]);
   });
 });
 
@@ -752,3 +898,69 @@ describe("replicas that lose the database", () => {
     assert.ok(listings[1]! >= 11, `the second sweep came after ${listings[1]} heartbeats`);
   });
 });
+
+for (const { name, skip } of BACKENDS) {
+  describe(`a replica that lost its lease on a task it still runs, on ${name}`, { skip }, () => {
+    it("stops the run at its next event, which isn't stored or sent on", async () => {
+      const database = name === "SQLite" ? join(await tempDir("jig-replicas-"), "jig.db") : await postgresDatabase();
+      const open = async () => {
+        const store = await openStore(database);
+        opened.push(() => store.close());
+        return store;
+      };
+      const base = await open();
+      await base.putTenant({ id: "acme", limits: LIMITS }, []);
+      // A's renewals don't come back from the first on, as a frozen replica's aren't made, while its run
+      // writes on: what a replica does between its waking and its next round of renewals.
+      let wake!: () => void;
+      const frozen = new Promise<void>((done) => (wake = done));
+      const mine = await open();
+      const renew = mine.renew.bind(mine);
+      mine.renew = async (...args) => (await frozen, renew(...args));
+      // A run that says what the test tells it to, until it is stopped.
+      const said: JigEvent[] = [];
+      let more: (() => void) | undefined;
+      let cancels = 0;
+      const say = (seq: number) => (said.push({ v: 1, seq, ts: new Date().toISOString(), type: "text", text: `step ${seq}` }), more?.());
+      const runner: Runner = {
+        start: async () => ({
+          events: (async function* () {
+            while (!cancels) {
+              if (said.length) yield said.shift()!;
+              else await new Promise<void>((done) => (more = done));
+            }
+          })(),
+          wait: async () => ({ exitCode: null, timedOut: false }),
+          cancel: () => (cancels++, more?.()),
+        }),
+      };
+      const lease = 600;
+      const a = newScheduler(mine, runner, { concurrency: 1, replicaId: "A", leaseMs: lease });
+      // Before A is closed after the test, which waits for its round.
+      opened.push(async () => wake());
+      await a.start();
+      const { id } = await base.createTask("acme", QUIET);
+      const sent: number[] = [];
+      a.updates.on(id, (update: { event?: JigEvent }) => update.event && sent.push(update.event.seq));
+      await a.poke();
+      say(1);
+      await until(async () => (await base.events(id)).length === 1, "the run's first event to be stored");
+      // B's rounds end the task once its lease has run out.
+      await newScheduler(await open(), new QuietRunner(), { concurrency: 1, replicaId: "B", leaseMs: lease }).start();
+      const ended = await until(async () => {
+        const task = (await base.task(id))!;
+        return task.status === "error" && task;
+      }, "the other replica to end the task");
+      assert.match(ended.error!, /stopped renewing its lease/);
+      assert.equal(cancels, 0);
+      say(2);
+      await until(() => cancels > 0, "the run to be stopped at its next event");
+      await a.settled();
+      assert.equal(a.running(), 0);
+      assert.deepEqual((await base.events(id)).map(({ seq }) => seq), [1]);
+      assert.deepEqual(sent, [1]);
+      const task = (await base.task(id))!;
+      assert.deepEqual([task.status, task.error, task.ended], ["error", ended.error, ended.ended]);
+    });
+  });
+}

@@ -1158,6 +1158,12 @@ const apiTests = (name: (typeof BACKENDS)[number]["name"]) => {
 
   it("deletes an ended task's content with DELETE, and keeps its row, its usage and its cost", async () => {
     const api = await service();
+    // An approval for each task, kept just before its outcome is: one that has ended takes no more.
+    const finish = api.store.finish.bind(api.store);
+    api.store.finish = async (task, owner, outcome) => {
+      await api.store.addApproval(task, { id: "ap_1", step: 1, tool: "bash", description: "rm -rf build" });
+      return finish(task, owner, outcome);
+    };
     const older = (await call(api, KEYS.acme, "POST", "/v1/tasks", { prompt: "exit 0" })).body.id;
     const id = (await call(api, KEYS.acme, "POST", "/v1/tasks", { prompt: "exit 0", workspace: { files: { "secret.txt": "a secret\n" } }, model: "claude-haiku-4-5", outputs: ["secret.txt"] })).body.id;
     const before = await statusOf(api, id, "succeeded");
@@ -1165,7 +1171,6 @@ const apiTests = (name: (typeof BACKENDS)[number]["name"]) => {
     assert.deepEqual((await api.store.task(id))!.spec.outputs, ["secret.txt"]);
     await statusOf(api, older, "succeeded");
     await api.scheduler.settled();
-    await api.store.addApproval(id, { id: "ap_1", step: 1, tool: "bash", description: "rm -rf build" });
     assert.deepEqual([before.purged, before.prompt, before.result, before.stats], [null, "exit 0", "Done.", { stop: "end_turn", steps: 2 }]);
 
     // Not without a key, not another tenant's, and only GET and DELETE on a task's own path.
@@ -2510,7 +2515,7 @@ describe("the SQLite store's writes", () => {
     assert.equal((await store.inStatus("running")).length, 0);
     const claimed = await Promise.all(claims);
     assert.deepEqual(claimed.map((task) => (typeof task === "object" ? task.id : task)), [made[0].id, "tenant full", made[1].id]);
-    assert.deepEqual(await Promise.all(rest), [undefined, true, false, true, false]);
+    assert.deepEqual(await Promise.all(rest), [true, true, false, true, false]);
     assert.equal(counted.n, 1);
     assert.equal((await store.task(made[0].id))!.status, "succeeded");
     assert.equal((await store.events(made[0].id)).length, 1);

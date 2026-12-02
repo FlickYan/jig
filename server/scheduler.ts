@@ -517,7 +517,10 @@ export class Scheduler {
         // is kept already: it is stored, and can be answered, but its webhook isn't sent.
         const approval = request && (await this.retrying(() => this.store.addApproval(task.id, request), run));
         if (approval) asked.set(approval.id, Date.parse(kept.ts));
-        await this.retrying(() => this.store.addEvent(task.id, kept.seq, kept), run);
+        if (!(await this.retrying(() => this.store.addEvent(task.id, kept.seq, kept), run))) {
+          this.lost(run);
+          continue;
+        }
         stored++;
         // jig's own word on how it was answered is the record, but for an answer by the API it never gave:
         // a run's commands may write its events (on Docker and Kubernetes), so that one is only logged.
@@ -534,8 +537,8 @@ export class Scheduler {
       }
       if (held) {
         const last = held;
-        await this.retrying(() => this.store.addEvent(task.id, last.seq, last), run);
-        this.updates.emit(task.id, { event: last } satisfies Update);
+        if (await this.retrying(() => this.store.addEvent(task.id, last.seq, last), run)) this.updates.emit(task.id, { event: last } satisfies Update);
+        else this.lost(run);
       }
       exit = await run.handle.wait();
     } catch (err) {
@@ -559,6 +562,17 @@ export class Scheduler {
     });
     this.recording.add(recorded);
     await recorded.finally(() => this.recording.delete(recorded));
+  }
+
+  /**
+   * The store took none of the run's events: its task has ended under it, which only another replica does,
+   * once the lease ran out (this one was frozen, or cut off from the database, for longer than a lease, and
+   * hasn't come to its next renewal yet). The event isn't kept, so no stream is told of it, and the run is
+   * stopped now rather than at that renewal.
+   */
+  private lost(run: Run): void {
+    run.stopping ??= "lost";
+    run.handle?.cancel();
   }
 
   /**
