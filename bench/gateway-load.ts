@@ -11,6 +11,8 @@
 // of the clients, and the clients' number); WARM (twice the clients) is how many calls go first, unmeasured,
 // so a gateway just started isn't what is timed. GATEWAY_PROF=<dir> writes each gateway's CPU profile there,
 // and SCENARIOS=memory,redis1 runs only those (direct, memory, redis1, redis2).
+//   CHAOS=1 node bench/gateway-load.ts                            two gateways and a Redis of its own, failing in turn
+// (see chaos, below: it needs redis-server on the PATH, or REDIS_SERVER, and no JIG_TEST_REDIS_URL.)
 //
 // It checks what it measures: every request's body reached the provider byte for byte and with the pool's
 // key, every reply came back whole and byte for byte, what the gateway counted for each task and tenant is
@@ -88,12 +90,14 @@ function tail(i: number): string {
 /** The stand-in provider, a process of its own: `node bench/gateway-load.ts upstream` prints its URL and serves until killed. */
 async function upstream(): Promise<void> {
   const stats = { requests: 0, wrong: [] as string[], most: 0, mostOf: {} as Record<string, number> };
+  /** The calls whose replies it sent whole, and when (the same call again when it was tried again): for the failures' accounts. */
+  const finished: [number, number][] = [];
   let inflight = 0;
   const tenants = new Map<string, number>();
   const server = createServer((req, res) => {
     if (req.method === "GET") {
       // What it saw; and with /reset the most at once counted anew, for the bursts to be counted alone.
-      res.end(JSON.stringify(stats));
+      res.end(JSON.stringify(req.url === "/finished" ? finished : stats));
       if (req.url === "/reset") Object.assign(stats, { most: 0, mostOf: {} });
       return;
     }
@@ -127,7 +131,7 @@ async function upstream(): Promise<void> {
       const write = () => {
         if (res.destroyed) return;
         while (k < CHUNKS && due(k) <= performance.now()) res.write(DELTAS[k++]);
-        if (k === CHUNKS) return void res.end(tail(i));
+        if (k === CHUNKS) return void res.end(tail(i), () => finished.push([i, Date.now()]));
         setTimeout(write, Math.max(0, due(k) - performance.now()));
       };
       write();
@@ -138,7 +142,7 @@ async function upstream(): Promise<void> {
 }
 
 /** A child process to end with the scenario, and its first line on `stream` that `pattern` matches. */
-function child(args: string[], childEnv: NodeJS.ProcessEnv, stream: "stdout" | "stderr", pattern: RegExp): Promise<{ process: ChildProcess; match: RegExpExecArray }> {
+function child(args: string[], childEnv: NodeJS.ProcessEnv, stream: "stdout" | "stderr", pattern: RegExp, onLine: (line: string) => void = (line) => process.stderr.write(`${line}\n`)): Promise<{ process: ChildProcess; match: RegExpExecArray }> {
   // Its environment is what it is given, and no more: no key of a real provider goes near it.
   const started = spawn(process.execPath, args, { cwd: ROOT, env: { PATH: process.env.PATH, ...childEnv }, stdio: ["ignore", "pipe", "pipe"] });
   return new Promise((resolve, reject) => {
@@ -148,14 +152,14 @@ function child(args: string[], childEnv: NodeJS.ProcessEnv, stream: "stdout" | "
     createInterface(started[stream]!).on("line", (line) => {
       const match = pattern.exec(line);
       if (match) resolve({ process: started, match });
-      else process.stderr.write(`${line}\n`);
+      else onLine(line);
     });
   });
 }
 
-async function end(started: ChildProcess): Promise<void> {
-  if (started.exitCode !== null) return;
-  started.kill("SIGTERM");
+async function end(started: ChildProcess, signal: "SIGTERM" | "SIGKILL" = "SIGTERM"): Promise<void> {
+  if (started.exitCode !== null || started.signalCode !== null) return;
+  started.kill(signal);
   await new Promise((done) => started.once("exit", done));
 }
 
@@ -202,6 +206,76 @@ async function json(url: string, credential: string): Promise<any> {
   return res.json();
 }
 
+/** What the clients make their calls with: each task's token, what fills a body, and their connections. */
+interface Client {
+  tokens: string[];
+  padding: string;
+  agent: Agent;
+}
+
+function newClient(): Client {
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  // Every other task has a budget, as a task with maxCostUsd does: the gateway reads its spending before each call.
+  const tokens = Array.from({ length: TASKS }, (_, task) => mintToken(SECRET, { tenant: tenantOf(task), task: `task-${task}`, exp, budgetUsd: task % 2 ? 1000 : null }));
+  const padding = "The conversation so far, as long as a few turns of a coding task make it. ".repeat(Math.ceil((BODY_KB * 1024) / 75)).slice(0, BODY_KB * 1024);
+  return { tokens, padding, agent: new Agent({ keepAlive: true, maxSockets: Infinity }) };
+}
+
+/**
+ * How one request ended: with `error` when no reply came or it broke off (what came of it is in `body`),
+ * or else whole, as HTTP has it, with its status; `exact` when it is a 200 of the bytes the provider sends
+ * for the call. `first` and `ended` are when its first byte and its end came.
+ */
+interface Reply {
+  status?: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+  error?: string;
+  exact: boolean;
+  first?: number;
+  ended: number;
+}
+
+/** One request for call `i` of `task`, to a gateway or (`direct`) to the provider itself. It never rejects. */
+function attempt(client: Client, target: Target, direct: boolean, i: number, task: number, streamMs?: number): Promise<Reply> {
+  return new Promise((done) => {
+    const body = bodyOf(i, client.padding);
+    let first: number | undefined;
+    const req = request(`${direct ? target.url : `${target.url}/anthropic`}/v1/messages?beta=true`, {
+      method: "POST",
+      agent: client.agent,
+      headers: {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": direct ? POOL_KEY : client.tokens[task],
+        "x-load-call": String(i),
+        "x-load-tenant": tenantOf(task),
+        "x-load-sha256": createHash("sha256").update(body).digest("hex"),
+        ...(streamMs !== undefined && { "x-load-stream-ms": String(streamMs) }),
+        "content-length": String(body.length),
+      },
+    });
+    req.on("error", (err) => done({ headers: {}, body: Buffer.alloc(0), error: err.message, exact: false, ended: performance.now() }));
+    req.on("response", (res) => {
+      const chunks: Buffer[] = [];
+      const reply = (error?: string): Reply => ({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), error, exact: false, first, ended: performance.now() });
+      res.on("data", (chunk: Buffer) => {
+        first ??= performance.now();
+        chunks.push(chunk);
+      });
+      res.on("error", (err) => done(reply(`its reply broke off: ${err.message}`)));
+      res.on("end", () => {
+        const ended = reply();
+        // A reply cut short never ends for HTTP (its last chunk is missing), so this is one the client takes for whole.
+        if (!res.complete) ended.error = "its reply broke off";
+        else ended.exact = res.statusCode === 200 && ended.body.equals(Buffer.concat([Buffer.from(head(i)), MIDDLE, Buffer.from(tail(i))]));
+        done(ended);
+      });
+    });
+    req.end(body);
+  });
+}
+
 /** True when two sums of the same amounts, added in another order or by Redis, are the same amount. */
 const close = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
 
@@ -213,60 +287,26 @@ const close = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(1, Ma
 async function load(targets: Target[], provider: Target, direct: boolean): Promise<string[]> {
   const wrong: string[] = [];
   const failed = (what: string) => wrong.length < 10 && wrong.push(what);
-  const exp = Math.floor(Date.now() / 1000) + 3600;
-  // Every other task has a budget, as a task with maxCostUsd does: the gateway reads its spending before each call.
-  const tokens = Array.from({ length: TASKS }, (_, task) => mintToken(SECRET, { tenant: tenantOf(task), task: `task-${task}`, exp, budgetUsd: task % 2 ? 1000 : null }));
-  const padding = "The conversation so far, as long as a few turns of a coding task make it. ".repeat(Math.ceil((BODY_KB * 1024) / 75)).slice(0, BODY_KB * 1024);
-  const agent = new Agent({ keepAlive: true, maxSockets: Infinity });
+  const client = newClient();
+  const { tokens, agent } = client;
   const firstByte: number[] = [];
   const whole: number[] = [];
   const day = new Date().toISOString().slice(0, 10);
   /** The task of each call made, the bursts' too: what the spending is checked against. */
   const made: number[] = [];
 
-  const call = (i: number, task = taskOf(i), streamMs?: number): Promise<void> =>
-    new Promise((done) => {
-      made[i] = task;
-      const body = bodyOf(i, padding);
-      const start = performance.now();
-      let first: number | undefined;
-      const target = targets[i % targets.length];
-      const req = request(`${direct ? target.url : `${target.url}/anthropic`}/v1/messages?beta=true`, {
-        method: "POST",
-        agent,
-        headers: {
-          "content-type": "application/json",
-          "anthropic-version": "2023-06-01",
-          "x-api-key": direct ? POOL_KEY : tokens[task],
-          "x-load-call": String(i),
-          "x-load-tenant": tenantOf(task),
-          "x-load-sha256": createHash("sha256").update(body).digest("hex"),
-          ...(streamMs !== undefined && { "x-load-stream-ms": String(streamMs) }),
-          "content-length": String(body.length),
-        },
-      });
-      req.on("error", (err) => (failed(`call ${i}: ${err.message}`), done()));
-      req.on("response", (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => {
-          first ??= performance.now();
-          chunks.push(chunk);
-        });
-        res.on("error", (err) => (failed(`call ${i}: its reply broke off: ${err.message}`), done()));
-        res.on("end", () => {
-          const ended = performance.now();
-          const reply = Buffer.concat(chunks);
-          if (res.statusCode !== 200) failed(`call ${i}: ${res.statusCode} ${reply.toString().slice(0, 200)}`);
-          else if (!reply.equals(Buffer.concat([Buffer.from(head(i)), MIDDLE, Buffer.from(tail(i))]))) failed(`call ${i}: its reply is not the bytes the provider sent`);
-          else {
-            firstByte.push(first! - start);
-            whole.push(ended - start);
-          }
-          done();
-        });
-      });
-      req.end(body);
-    });
+  const call = async (i: number, task = taskOf(i), streamMs?: number): Promise<void> => {
+    made[i] = task;
+    const start = performance.now();
+    const reply = await attempt(client, targets[i % targets.length], direct, i, task, streamMs);
+    if (reply.error) failed(`call ${i}: ${reply.error}`);
+    else if (reply.status !== 200) failed(`call ${i}: ${reply.status} ${reply.body.toString().slice(0, 200)}`);
+    else if (!reply.exact) failed(`call ${i}: its reply is not the bytes the provider sent`);
+    else {
+      firstByte.push(reply.first! - start);
+      whole.push(reply.ended - start);
+    }
+  };
 
   let next = 0;
   const calls = (until: number) =>
@@ -437,8 +477,343 @@ async function scenario(name: string, gateways: number, redis?: string): Promise
   }
 }
 
+// The failures, with CHAOS=1: two gateways sharing a Redis of the script's own under the load above, the
+// caps a little under what the clients ask for so that calls wait for slots throughout, and in turn
+//   1. one gateway killed (SIGKILL) with replies in flight, and started again;
+//   2. Redis stopped (SIGSTOP) for STALL_MS (3000), longer than a command waits for it, then let go on;
+//   3. Redis killed and started again with nothing of what it held.
+// The clients do as jig does: its SDK tries a call again twice when no reply begins (the connection fails, or
+// a 429 or 5xx, after the reply's retry-after), and jig asks again, three times in all, when a reply breaks
+// off. LEASE_MS (6000) is the state's leaseMs, ON_STATE_ERROR (closed) its onStateError. What must hold, by
+// docs/server.md, and is checked:
+//   - a call is answered whole, byte for byte, or fails where its client sees it: a reply cut short never
+//     ends as a whole one does;
+//   - what Redis has of each task's and tenant's spending is no less than what the provider sent for the
+//     replies that ended whole while Redis could be reached (those that end while it can't may go
+//     uncounted, and its restart forgets all before it), and no more than what the provider sent whole;
+//   - the provider never holds more than the caps, but for the calls in flight when Redis forgot them
+//     (twice the caps at most, while they last) and, with "open", each gateway's own caps over those of
+//     Redis while it can't be reached;
+//   - the killed gateway's slots are free again within leaseMs, and the slots a stall left taken within
+//     leaseMs of its end; after all of it no slot is taken in Redis, no gateway has a call in flight or
+//     waiting, bursts of twice the caps reach exactly the caps, and no gateway ended but the one killed.
+
+const LEASE_MS = env("LEASE_MS", 6000);
+const STALL_MS = env("STALL_MS", 3000);
+const ON_STATE_ERROR = process.env.ON_STATE_ERROR === "open" ? "open" : "closed";
+/** How far apart two processes may see the same moment, on a busy machine. */
+const SLACK_MS = 1000;
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/** A port nothing listens on, for the Redis to come back to after its restart. */
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address() as AddressInfo;
+  await new Promise((done) => server.close(done));
+  return port;
+}
+
+/** A Redis of the script's own, with nothing kept on disk, as the tests' is. */
+function startRedis(port: number, dir: string): Promise<ChildProcess> {
+  const args = ["--port", String(port), "--bind", "127.0.0.1", "--requirepass", "jigtest", "--save", "", "--appendonly", "no", "--dir", dir];
+  const started = spawn(process.env.REDIS_SERVER ?? "redis-server", args, { stdio: ["ignore", "pipe", "inherit"] });
+  return new Promise((resolve, reject) => {
+    started.once("error", (err) => reject(new Error(`redis-server could not be started (${err.message}): CHAOS=1 needs it on the PATH, or REDIS_SERVER`)));
+    started.once("exit", (code) => reject(new Error(`redis-server ended with ${code} before it was up`)));
+    createInterface(started.stdout!).on("line", (line) => /Ready to accept connections/.test(line) && resolve(started));
+  });
+}
+
+async function chaos(): Promise<boolean> {
+  const gatewayCount = 2;
+  // Under what the clients ask for, so the queue and the caps are at work when each failure comes.
+  const cap = env("CONCURRENT", Math.ceil(CLIENTS * 0.75));
+  const tenantCap = env("TENANT_CONCURRENT", Math.ceil(CLIENTS / TENANTS) + 1);
+  console.log(`\n## Two gateways sharing a Redis, failing in turn (onStateError: ${ON_STATE_ERROR}, leaseMs ${LEASE_MS}, caps ${cap} in all and ${tenantCap} a tenant)`);
+  const wrong: string[] = [];
+  const failed = (what: string) => wrong.length < 20 && wrong.push(what);
+  const dir = mkdtempSync(join(tmpdir(), "jig-gateway-chaos-"));
+  const prefix = `jig:chaos:${randomUUID()}:`;
+  const children = new Set<ChildProcess>();
+  const began = Date.now();
+  const say = (line: string) => console.log(`  ${((Date.now() - began) / 1000).toFixed(1).padStart(5)} s  ${line}`);
+  let probe: Redis | undefined;
+  /** Gateways that were ended on purpose: any other that ends is what must not happen. */
+  const ended = new Set<ChildProcess>();
+  try {
+    const port = await freePort();
+    const redisUrl = `redis://:jigtest@127.0.0.1:${port}/1`;
+    let redis = await startRedis(port, dir);
+    children.add(redis);
+    const provider = await child([fileURLToPath(import.meta.url), "upstream"], { CHUNKS: String(CHUNKS), STREAM_MS: String(STREAM_MS) }, "stdout", /^(http:\S+)$/);
+    children.add(provider.process);
+    const providerUrl = provider.match[1];
+
+    // Each gateway says on stderr when Redis goes away and when it is back: between the two, and only then,
+    // a reply's spending may go uncounted.
+    const outages: { down: number; back?: number }[][] = [[], []];
+    const gateways: { process: ChildProcess; target: Target }[] = [];
+    const startGateway = async (n: number, listen = 0, metrics = 0) => {
+      const config: GatewayConfig = {
+        listen: { port: listen },
+        metrics: { port: metrics },
+        upstream: { baseUrl: providerUrl, keyEnv: ["LOAD_POOL_KEY"] },
+        limits: { concurrent: cap, requestsPerMinute: 60_000_000, tenantDefaults: { concurrent: tenantCap, requestsPerMinute: 60_000_000, dailyUsd: 1_000_000, monthlyUsd: 1_000_000 } },
+        adminTokenEnv: "LOAD_ADMIN",
+        state: { redis: redisUrl, prefix, leaseMs: LEASE_MS, onStateError: ON_STATE_ERROR },
+      };
+      writeFileSync(join(dir, `gateway-${n}.json`), JSON.stringify(config));
+      const onLine = (line: string) => {
+        if (line.includes("Redis can't be reached")) outages[n].push({ down: Date.now() });
+        if (line.includes("Redis is back") && outages[n].length) outages[n].at(-1)!.back = Date.now();
+        say(`gateway ${n}: ${line.replace(/^jig gateway: /, "")}`);
+      };
+      const gateway = await child(["server/gateway.ts", "--config", join(dir, `gateway-${n}.json`)], { JIG_GATEWAY_SECRET: SECRET, LOAD_POOL_KEY: POOL_KEY, LOAD_ADMIN: ADMIN }, "stderr", /listening on (\S+) \(metrics=(\S+)\)/, onLine);
+      children.add(gateway.process);
+      gateway.process.once("exit", (code, signal) => ended.has(gateway.process) || failed(`gateway ${n} ended by itself (${signal ?? code})`));
+      gateways[n] = { process: gateway.process, target: { url: gateway.match[1], metricsUrl: gateway.match[2], pid: gateway.process.pid } };
+    };
+    for (let n = 0; n < gatewayCount; n++) await startGateway(n);
+    const targets = () => gateways.map(({ target }) => target);
+    probe = new Redis(redisUrl);
+    /** The leases in Redis taken longer ago than `ms`, by Redis's own clock: with `ms` 0 all, the ones that ended and were not yet swept away too. */
+    const leases = async (ms: number, key = "inflight") => {
+      const [seconds, micros] = (await probe!.command(["TIME"])) as string[];
+      const now = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+      return Number(await probe!.command(["ZCOUNT", prefix + key, "-inf", now + LEASE_MS - ms]));
+    };
+
+    // The calls, as jig makes them. Behind a Service another try may reach the other replica: so here.
+    const client = newClient();
+    const attempts: { i: number; task: number; gateway: number; ended: number; whole: boolean }[] = [];
+    const made: number[] = [];
+    const tally = { whole: 0, gaveUp: 0, brokeOff: 0, unreached: 0, refused: {} as Record<string, number> };
+    const asJig = async (i: number, task = taskOf(i), streamMs?: number): Promise<boolean> => {
+      made[i] = task;
+      for (let turn = 0; turn < 3; turn++) {
+        if (turn) await sleep(500);
+        for (let tries = 0; ; tries++) {
+          const gateway = (i + turn + tries) % gatewayCount;
+          const reply = await attempt(client, gateways[gateway].target, false, i, task, streamMs);
+          const whole = !reply.error && reply.status === 200;
+          attempts.push({ i, task, gateway, ended: Date.now(), whole });
+          if (whole) {
+            if (!reply.exact) failed(`call ${i}: a reply that ended as a whole one is not the bytes the provider sent (${reply.body.length} bytes of it)`);
+            return true;
+          }
+          if (reply.status === 200) {
+            tally.brokeOff++;
+            break;
+          }
+          if (reply.status === undefined) tally.unreached++;
+          else tally.refused[reply.status] = (tally.refused[reply.status] ?? 0) + 1;
+          // With "closed" a gateway without its Redis answers 503; nothing else is refused under this load.
+          if (reply.status !== undefined && !(reply.status === 503 && ON_STATE_ERROR === "closed")) failed(`call ${i}: ${reply.status} ${reply.body.toString().slice(0, 200)}`);
+          if (tries === 2 || (reply.status !== undefined && reply.status < 500 && ![408, 409, 429].includes(reply.status))) return false;
+          const after = Number(reply.headers["retry-after"]);
+          await sleep(after > 0 && after <= 60 ? after * 1000 : 500 * 2 ** tries * (1 - Math.random() * 0.25));
+        }
+      }
+      return false;
+    };
+    let next = 0;
+    let stop = false;
+    const clients = Promise.all(
+      Array.from({ length: CLIENTS }, async () => {
+        while (!stop) tally[(await asJig(next++)) ? "whole" : "gaveUp"]++;
+      }),
+    );
+
+    type Seen = { requests: number; wrong: string[]; most: number; mostOf: Record<string, number> };
+    /** What the provider held at once since the last time this asked, against `times` the caps. */
+    const held = async (when: string, times = 1) => {
+      const { most, mostOf } = (await (await fetch(`${providerUrl}/reset`)).json()) as Seen;
+      const mostOfOne = Math.max(0, ...Object.values(mostOf));
+      if (most > times * cap) failed(`${when}, the provider held ${most} calls at once, over ${times > 1 ? `${times} times ` : ""}the cap of ${cap}`);
+      if (mostOfOne > times * tenantCap) failed(`${when}, the provider held ${mostOfOne} calls of one tenant at once, over ${times > 1 ? `${times} times ` : ""}its cap of ${tenantCap}`);
+      say(`${when}, the provider held ${most} calls at once at most, ${mostOfOne} of one tenant${times > 1 ? ` (${times} times the caps allowed)` : ""}; ${tally.whole} calls answered whole so far, ${tally.gaveUp} given up`);
+    };
+    /**
+     * Waits until every gateway that said Redis could not be reached, at `since` or later, has said it is
+     * back. `all` when each must have said so: a stall longer than a command waits fails a command of each,
+     * where a restart between two commands is one a gateway never hears of (it connects again for the next).
+     */
+    const back = async (since: number, all: boolean) => {
+      const settled = () => outages.every((of) => (!all || of.some(({ down }) => down >= since)) && of.every(({ back }) => back !== undefined));
+      if (!all) await sleep(300);
+      for (const until = Date.now() + 15_000; !settled() && Date.now() < until; ) await sleep(20);
+      if (!settled()) failed(`a gateway did not say within 15 seconds that Redis ${all ? "could not be reached and " : ""}was back`);
+    };
+
+    await sleep(2000);
+    await held("before any failure");
+
+    // 1. A gateway dies with replies in flight, and another is started in its place, at its address.
+    const victim = gateways[1];
+    ended.add(victim.process);
+    const killed = Date.now();
+    const dead = new Promise((done) => victim.process.once("exit", done));
+    victim.process.kill("SIGKILL");
+    const taken = (await probe.command(["ZRANGE", prefix + "inflight", 0, -1])) as string[];
+    await dead;
+    const { port: listen } = new URL(victim.target.url);
+    const { port: metrics } = new URL(victim.target.metricsUrl!);
+    await startGateway(1, Number(listen), Number(metrics));
+    say(`gateway 1 was killed with ${taken.length} slots taken in Redis by the two, and listens again ${Date.now() - killed} ms later`);
+    // The live gateway's replies end within their quarter second; what is left a second on was the dead one's.
+    let left = 0;
+    let freed: number | undefined;
+    for (const until = killed + LEASE_MS + 5000; Date.now() < until; await sleep(50)) {
+      const still = taken.length ? ((await probe.command(["ZMSCORE", prefix + "inflight", ...taken])) as (string | null)[]).filter((score) => score !== null).length : 0;
+      if (Date.now() - killed < 1000 + STREAM_MS) left = still;
+      else if (!still) {
+        freed = Date.now() - killed;
+        break;
+      }
+    }
+    if (freed === undefined) failed(`slots of the killed gateway were still taken ${LEASE_MS + 5000} ms after it died, with leaseMs ${LEASE_MS}`);
+    else if (freed > LEASE_MS + SLACK_MS) failed(`the killed gateway's slots were free only ${freed} ms after it died, with leaseMs ${LEASE_MS}`);
+    say(`the killed gateway left ${left} slots taken, free again ${freed} ms after it died`);
+    await sleep(1000);
+    await held("through a gateway's death");
+
+    // 2. Redis stops answering, for longer than a command waits, and then goes on with what it was sent.
+    const stopped = Date.now();
+    redis.kill("SIGSTOP");
+    await sleep(STALL_MS);
+    redis.kill("SIGCONT");
+    const went = Date.now();
+    await back(stopped, true);
+    await sleep(1500);
+    const stalled = await leases(1000 + STREAM_MS);
+    let cleared = Date.now() - went;
+    for (const until = went + LEASE_MS + 5000; (await leases(1000 + STREAM_MS)) > 0 && Date.now() < until; await sleep(50)) cleared = Date.now() - went;
+    if (cleared > LEASE_MS + SLACK_MS) failed(`slots that Redis's stall left taken were free only ${cleared} ms after it ended, with leaseMs ${LEASE_MS}`);
+    say(`Redis stopped for ${went - stopped} ms; 1.5 s after the gateways had it back ${stalled} slots were taken that no reply held, and none ${cleared} ms after it went on`);
+    await held("through Redis's stall", ON_STATE_ERROR === "open" ? 1 + gatewayCount : 1);
+
+    // 3. Redis dies and comes back empty. What it had of the spending is read first: after, it is gone.
+    const day = new Date().toISOString().slice(0, 10);
+    const readSpending = async () => ({
+      tasks: (await Promise.all(Array.from({ length: TASKS }, (_, task) => json(`${gateways[0].target.url}/usage/task-${task}`, client.tokens[task])))) as { requests: number; usage: Usage; costUsd: number }[],
+      tenants: (await Promise.all(Array.from({ length: TENANTS }, (_, tenant) => json(`${gateways[0].target.url}/usage?tenant=tenant-${tenant}&from=${day}&to=${new Date().toISOString().slice(0, 10)}`, ADMIN)))).map(({ total }) => total as Record<string, number>),
+    });
+    const finishedAtProvider = async () => (await (await fetch(`${providerUrl}/finished`)).json()) as [number, number][];
+    /**
+     * What Redis has against what it must: no less than the replies of `counted`, which ended whole at their
+     * clients while their gateway had its Redis, and no more than those of `sent`, which the provider sent whole.
+     */
+    const account = (when: string, spending: Awaited<ReturnType<typeof readSpending>>, counted: number[], sent: number[]) => {
+      const fields = ["requests", "input", "cacheRead", "cacheWrite", "output", "costUsd"] as const;
+      const sum = (calls: number[], of: (task: number) => boolean) => {
+        const total = { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, costUsd: 0 };
+        for (const i of calls) {
+          if (!of(made[i])) continue;
+          const usage = usageOf(i);
+          total.requests++;
+          for (const field of ["input", "cacheRead", "cacheWrite", "output"] as const) total[field] += usage[field];
+          total.costUsd += costOf(MODEL, usage)!;
+        }
+        return total;
+      };
+      const within = (who: string, has: Record<string, number>, of: (task: number) => boolean) => {
+        const [least, most] = [sum(counted, of), sum(sent, of)];
+        const short = fields.filter((field) => has[field] < least[field] && !(field === "costUsd" && close(has[field], least[field])));
+        const over = fields.filter((field) => has[field] > most[field] && !(field === "costUsd" && close(has[field], most[field])));
+        if (short.length) failed(`${when}, ${who} was counted ${JSON.stringify(has)}, less than the replies that ended whole with Redis there: ${JSON.stringify(least)}`);
+        if (over.length) failed(`${when}, ${who} was counted ${JSON.stringify(has)}, more than the provider sent whole: ${JSON.stringify(most)}`);
+      };
+      spending.tasks.forEach(({ requests, usage, costUsd }, task) => within(`task-${task}`, { requests, ...usage, costUsd }, (of) => of === task));
+      spending.tenants.forEach((total, tenant) => within(`tenant-${tenant}`, total, (of) => of % TENANTS === tenant));
+      return spending.tasks.reduce((n, { requests }) => n + requests, 0);
+    };
+    /** How many of the replies `whole`, which ended whole at their clients, Redis has not counted, at the least: by each task's count. */
+    const uncounted = (spending: Awaited<ReturnType<typeof readSpending>>, whole: number[]) =>
+      spending.tasks.reduce((n, { requests }, task) => n + Math.max(0, whole.filter((i) => made[i] === task).length - requests), 0);
+    const away = ({ gateway, ended }: (typeof attempts)[number]) => outages[gateway].some(({ down, back }) => ended >= down - SLACK_MS && ended <= (back ?? Infinity) + SLACK_MS);
+    for (const [n, of] of outages.entries()) {
+      for (const { down } of of) if (down < stopped || down > went + 5000) failed(`gateway ${n} could not reach Redis ${down - stopped} ms after it was stopped, ${down - went} ms after it went on`);
+    }
+
+    const read = Date.now();
+    const before = await readSpending().catch((err: Error) => void failed(`before Redis's restart, the spending could not be read: ${err.message}`));
+    const sentBefore = (await finishedAtProvider()).map(([i]) => i);
+    if (before) {
+      const whole = attempts.filter(({ whole, ended }) => whole && ended < read);
+      const counted = account("before Redis's restart", before, whole.filter((attempt) => !away(attempt)).map(({ i }) => i), sentBefore);
+      say(`Redis has counted ${counted} replies: of the ${whole.length} that ended whole so far, ${whole.filter(away).length} ended while a gateway could not reach it and may go uncounted (${uncounted(before, whole.map(({ i }) => i))} did, at the least)`);
+    }
+    await held("after the stall");
+    const gone = Date.now();
+    redis.kill("SIGKILL");
+    await new Promise((done) => redis.once("exit", done));
+    children.delete(redis);
+    redis = await startRedis(port, dir);
+    children.add(redis);
+    say(`Redis was killed, and is up again, empty, ${Date.now() - gone} ms later`);
+    await back(gone, false);
+    await sleep(1500);
+    await held("through Redis's restart", ON_STATE_ERROR === "open" ? 1 + gatewayCount : 2);
+    await sleep(2000);
+    await held("after Redis's restart");
+    for (const [n, of] of outages.entries()) {
+      for (const { down } of of) if (down > went + 5000 && (down < gone || down > gone + 5000)) failed(`gateway ${n} could not reach Redis ${down - gone} ms after its restart`);
+    }
+
+    // Then nothing is done to them: the calls end, and what is left must be nothing.
+    stop = true;
+    await clients;
+    const quiet = Date.now();
+    while ((await leases(0)) > 0 && Date.now() < quiet + LEASE_MS + 5000) await sleep(50);
+    if (Date.now() - quiet > LEASE_MS + SLACK_MS) failed(`slots were still taken in Redis ${Date.now() - quiet} ms after the last call ended`);
+    say(`the calls are over: ${tally.whole} answered whole, ${tally.gaveUp} given up after jig's tries (${tally.brokeOff} replies broke off, ${tally.unreached} requests met no gateway, refused: ${JSON.stringify(tally.refused)}); no slot is taken in Redis ${Date.now() - quiet} ms later`);
+    // The caps, as after a load without failures: exactly reached, so kept and with no slot lost.
+    await fetch(`${providerUrl}/reset`);
+    const burst = async (tasks: number[]) => {
+      for (const whole of await Promise.all(tasks.map((task) => asJig(next++, task, BURST_MS)))) if (!whole) failed("a call of the bursts that end the run was not answered");
+    };
+    for (let tenant = 0; tenant < TENANTS; tenant++) await burst(Array.from({ length: 2 * tenantCap }, () => tenant));
+    await burst(Array.from({ length: 2 * cap }, (_, k) => k % TENANTS));
+    client.agent.destroy();
+    const seen = (await (await fetch(providerUrl)).json()) as Seen;
+    for (const what of seen.wrong) failed(`at the provider, ${what}`);
+    const [all, each] = [Math.min(cap, TENANTS * tenantCap), Math.min(tenantCap, cap)];
+    if (seen.most !== all) failed(`in the bursts that end the run the provider held ${seen.most} calls at once at most, not the cap of ${all}`);
+    for (let tenant = 0; tenant < TENANTS; tenant++) {
+      if (seen.mostOf[`tenant-${tenant}`] !== each) failed(`in the bursts that end the run the provider held ${seen.mostOf[`tenant-${tenant}`]} calls of tenant-${tenant} at once at most, not its cap of ${each}`);
+    }
+    const after = await readSpending().catch((err: Error) => void failed(`after it all, the spending could not be read: ${err.message}`));
+    const sentAfter = (await finishedAtProvider()).filter(([, at]) => at >= gone - SLACK_MS).map(([i]) => i);
+    if (after) {
+      // A reply that ended as Redis died may have been counted by the one that is gone.
+      const whole = attempts.filter(({ whole, ended }) => whole && ended > gone + SLACK_MS);
+      const counted = account("after it all", after, whole.filter((attempt) => !away(attempt)).map(({ i }) => i), sentAfter);
+      say(`Redis has counted ${counted} replies since its restart: no fewer than the ${whole.filter((attempt) => !away(attempt)).length} that ended whole once the gateways had it back, no more than the ${sentAfter.length} the provider sent whole since`);
+    }
+    for (const [n, { process: gateway, target }] of gateways.entries()) {
+      if (gateway.exitCode !== null || gateway.signalCode !== null) failed(`gateway ${n} is not running any more`);
+      const lines = (await (await fetch(`${target.metricsUrl}/metrics`)).text()).split("\n");
+      for (const line of lines) if (/^jig_gateway_(inflight|waiting)(\{.*\})? [^0]/.test(line)) failed(`after it all, on gateway ${n}, ${line}`);
+      say(`gateway ${n}: ${lines.filter((line) => /^jig_gateway_(state_errors_total|state_late_releases_total)/.test(line)).join(", ") || "no error of its state"}`);
+    }
+    const slots = await Promise.all(["inflight", ...Array.from({ length: TENANTS }, (_, n) => `inflight:tenant-${n}`)].map((key) => leases(0, key)));
+    if (slots.some(Boolean)) failed(`slots left in Redis: ${slots.join(", ")}`);
+    if (!wrong.length) console.log("  every reply whole and byte for byte or failed in its client's sight, the spending within what was sent and what Redis could be told, the caps kept but as the docs say, no slot left, and no gateway down but the one killed");
+    for (const what of wrong) console.log(`  WRONG: ${what}`);
+    return !wrong.length;
+  } finally {
+    probe?.close();
+    for (const started of children) ended.add(started);
+    // A stopped Redis is ended all the same: SIGKILL needs no answer.
+    for (const started of [...children].reverse()) await end(started, "SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   console.log(`node ${process.version}, ${cpus().length} cores; REQUESTS=${REQUESTS} CLIENTS=${CLIENTS} TASKS=${TASKS} TENANTS=${TENANTS} CHUNKS=${CHUNKS} STREAM_MS=${STREAM_MS} BODY_KB=${BODY_KB}`);
+  if (process.env.CHAOS) process.exit((await chaos()) ? 0 : 1);
   const redis = process.env.JIG_TEST_REDIS_URL;
   const only = process.env.SCENARIOS?.split(",");
   const scenarios: [string, string, number, string?][] = [
