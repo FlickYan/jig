@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { type Listener, Pool, type PoolStats, redactUrl, type Row } from "./pg.ts";
+import { BusyError, type Listener, Pool, type PoolStats, redactUrl, type Row } from "./pg.ts";
 import {
   type Answer,
   type Approval,
@@ -399,7 +399,7 @@ export class PostgresStore implements Store {
         if (ms > 0) {
           waiter.timer = setTimeout(() => {
             waiting.splice(waiting.indexOf(waiter), 1);
-            fail(new Error(`the creates before this one (${name}) weren't over within ${ms} ms`));
+            fail(new BusyError(`the creates before this one (${name}) weren't over within ${ms} ms`));
           }, ms);
         }
         waiting.push(waiter);

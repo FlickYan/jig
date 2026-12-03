@@ -23,6 +23,7 @@ import {
   type Approval,
   type Counts,
   type Decision,
+  busy,
   diskFull,
   FINISHED,
   isoDay,
@@ -237,7 +238,8 @@ export async function startService(
    * Serves a listener's requests, each answered with its x-request-id and logged at debug once it is over,
    * and on the API's listener (`api`) counted by its route. One that fails is a 500, and logged; one whose
    * write found the database's disk full is a 503 to try again later, as room may be made (a task that
-   * ends, an operator), where a 500 would read as a fault in the request.
+   * ends, an operator), where a 500 would read as a fault in the request. One that the database was too busy
+   * to answer in time (a connection, a create's turn or a lock didn't come) is a 503 to try again at once.
    */
   const handler =
     (serve: (req: IncomingMessage, res: ServerResponse, request: ServedRequest) => Promise<void>, api = false) =>
@@ -260,6 +262,7 @@ export async function startService(
       void serve(req, res, request).catch((err) => {
         if (res.headersSent) res.end();
         else if (diskFull(err)) reply(res, 503, { error: "The service's database is out of disk space" }, { "retry-after": "30" });
+        else if (busy(err)) reply(res, 503, { error: "The service's database is too busy to answer: try again" }, { "retry-after": "2" });
         else reply(res, 500, { error: "Internal error" });
         request.log.error("request failed", { err, tenant: request.tenant });
       });

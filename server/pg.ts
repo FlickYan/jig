@@ -63,6 +63,11 @@ export function redactUrl(url: string): string {
 }
 
 /** An error the server sent, with its SQLSTATE code. */
+/** A wait that ran out with nothing refused: for a connection of the pool, or for a turn. A caller may try again. */
+export class BusyError extends Error {
+  readonly busy = true;
+}
+
 export class PgError extends Error {
   code: string;
   detail?: string;
@@ -703,7 +708,7 @@ export class Pool implements Client {
       if (acquireTimeoutMs > 0) {
         waiter.timer = setTimeout(() => {
           this.waiting.splice(this.waiting.indexOf(waiter), 1);
-          fail(new Error(`no database connection was free within ${acquireTimeoutMs} ms (pool max ${max})`));
+          fail(new BusyError(`no database connection was free within ${acquireTimeoutMs} ms (pool max ${max})`));
         }, acquireTimeoutMs);
       }
       this.waiting.push(waiter);

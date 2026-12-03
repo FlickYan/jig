@@ -466,6 +466,16 @@ export function diskFull(err: unknown): boolean {
   return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" && (errcode & 0xff) === 13;
 }
 
+/**
+ * Whether `err` is of a database that was too busy to answer in time, having refused nothing: no connection
+ * of the pool came free, a create's turn didn't come, or Postgres gave up on a statement that waited too
+ * long (57014: a create behind its tenant's lock, a query behind another's). The request may be made again.
+ */
+export function busy(err: unknown): boolean {
+  const { busy, code } = (err ?? {}) as { busy?: unknown; code?: unknown };
+  return busy === true || code === "57014";
+}
+
 /** A task's columns but its prompt and its result, which a list leaves out, and its outputs, which a list never has. */
 export const TASK_COLUMNS = "id, tenant, spec, status, exit_code, stop, error, created, started, ended, stats, usage, cost, result_truncated, purged";
 /** The two it leaves out, or what stands in their place, for a list's SELECT. */

@@ -13,7 +13,7 @@ import { DockerRunner } from "../server/runners/docker.ts";
 import { LocalRunner } from "../server/runners/local.ts";
 import { Scheduler } from "../server/scheduler.ts";
 import { serviceMetrics } from "../server/service-metrics.ts";
-import { openStore, type Store, type Task, type Tenant } from "../server/store.ts";
+import { busy, openStore, type Store, type Task, type Tenant } from "../server/store.ts";
 import { sandboxProblem } from "../src/sandbox.ts";
 import { dropPostgresDatabases, NO_POSTGRES, postgresDatabase } from "./postgres.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
@@ -498,6 +498,40 @@ describe("a replica beside one that froze in the middle of a create, on Postgres
 
   // Two of a tenant's creates are in the database at a time, one where two would be all the creates' share
   // of a small pool.
+  it("answers 503, to try again, a create whose turn didn't come in time, and makes the task once it does", async () => {
+    const config = await shared({ database: await postgresDatabase(), databasePool: { max: 4, acquireTimeoutMs: 300 } });
+    const service = await replica(config);
+    const db = new Pool(config.database);
+    let commit!: () => void;
+    const go = new Promise<void>((done) => (commit = done));
+    let began!: () => void;
+    const ready = new Promise<void>((done) => (began = done));
+    const held = db.transaction(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(7366, hashtext('acme'))");
+      began();
+      await go;
+    });
+    opened.push(async () => (commit(), await held, await db.close()));
+    await ready;
+    const post = (n: number) => fetch(`${service.url}/v1/tasks`, { method: "POST", headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: JSON.stringify({ prompt: `task ${n}` }) });
+    // The first waits in the database for the tenant's lock; the others for their turn behind it, in the replica.
+    const first = post(0);
+    await sleep(100);
+    const late = await Promise.all([post(1), post(2)]);
+    for (const res of late) {
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get("retry-after"), "2");
+      assert.match(((await res.json()) as { error: string }).error, /too busy/);
+    }
+    commit();
+    await held;
+    assert.equal((await first).status, 201);
+    assert.equal((await post(3)).status, 201);
+    assert.equal((await call(service, "GET", "/v1/tasks")).body.tasks.length, 2, "the creates answered 503 made no task");
+    // And as that wait, the database's own giving up on a statement that waited too long (its 57014).
+    assert.deepEqual([busy(Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" })), busy(new Error("no")), busy(undefined)], [true, false, false]);
+  });
+
   for (const [max, waiting] of [[4, 1], [6, 2]]) {
     it(`renews its leases, stores its runs' events and outcomes and makes the other tenants' tasks meanwhile, with a pool of ${max}`, async () => {
       const { store, release } = await beside(10_000, ["a"], max);

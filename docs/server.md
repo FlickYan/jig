@@ -445,7 +445,9 @@ and it connects again. A create is sent the same way as a claim: the tenant's lo
 look for its `Idempotency-Key`, the counts of its caps and the insert go to the database together, and it
 commits without waiting for the replica, so a replica that is busy, or frozen, in the middle of a create
 holds up no other's creates for that tenant, and the database gives up on a create that waits too long
-before its replica does. A create that was sent is made though its replica died before answering: the
+before its replica does. That create, and one whose turn in its replica or whose connection didn't come in time
+(below), is answered 503 with `retry-after: 2` and `{"error": "The service's database is too busy to answer:
+try again"}`, and made no task: a client posts again. A create that was sent is made though its replica died before answering: the
 client that had no answer posts again, with its `Idempotency-Key` if it wants one task. The transactions
 still made a statement at a time (a tenant's API keys replaced, a task purged) are ended by the server once
 left idle for over a minute (`idle_in_transaction_session_timeout`, which each connection asks for), so a
