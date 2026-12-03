@@ -45,6 +45,13 @@ const POLL_MS = 250;
 /** The most of one tenant's waiting requests the state is asked about at once. */
 const MOST_ASKED = 16;
 
+/**
+ * The most rounds a slot stays kept back for a claimant whose requests all go through. A slot kept back is
+ * taken in the state and nobody's here, so nothing renews its lease: past this it is its own tenant's after
+ * all, long before a lease ends (a round is a round trip to the state).
+ */
+const MOST_ROUNDS_KEPT = 4;
+
 /** A slot `id` that a round let tenant `from`, kept back for a request of `tenant` that came meanwhile; with each tenant's turn. */
 interface Claim {
   index: number;
@@ -52,6 +59,8 @@ interface Claim {
   from: string;
   fromIndex: number;
   id: string;
+  /** The rounds it has been kept back for so far. */
+  rounds: number;
 }
 
 interface Waiter {
@@ -189,7 +198,8 @@ export class Limiter {
    * A round of several of a tenant's requests must not take the room that another tenant's requests, come
    * while it was with the state, would have had, had all been asked for one at a time. `claims` says which
    * of a round's slots are kept back for them; the next round asks for those requests, and each slot kept
-   * back is then given up for a request that found no room, kept back a round longer while its claimant
+   * back is then given up for a request that found no room, kept back a round longer (MOST_ROUNDS_KEPT at
+   * most) while its claimant
    * has more waiting than a round asks for, or its own tenant's after all.
    */
   private async serve(): Promise<number> {
@@ -239,7 +249,7 @@ export class Limiter {
         // while the state answered), the slot goes back.
         const first = queue[0];
         if (!first) {
-          void this.state.release(tenant, id).catch(() => {});
+          this.giveBack(tenant, id);
           return;
         }
         if (waiter && waiter !== first) waiter.id = first.id;
@@ -272,7 +282,7 @@ export class Limiter {
         }
         for (const claim of carried) {
           const of = told.get(claim.tenant);
-          if (!of || of.waiting <= 0 || !(of.refused || of.through === of.asked)) {
+          if (!of || of.waiting <= 0 || !(of.refused || of.through === of.asked) || (!of.refused && ++claim.rounds > MOST_ROUNDS_KEPT)) {
             after.push(claim);
             continue;
           }
@@ -307,7 +317,7 @@ export class Limiter {
             taken.set(claim.tenant, n + 1);
             const id = this.queues.get(claim.tenant)?.[n]?.id;
             if (id === undefined) return undefined;
-            void this.state.release(claim.from, claim.id).catch(() => {});
+            this.giveBack(claim.from, claim.id);
             return { id, answer: await this.state.admit(claim.tenant, id, this.limits(claim.tenant)).catch((err: Error) => err) };
           }),
         );
@@ -388,11 +398,23 @@ export class Limiter {
         has.set(most[0], has.get(most[0])! - 1);
         has.set(claimant.tenant, own + 1);
         claimant.waiting--;
-        claims.push({ index: claimant.index, tenant: claimant.tenant, from: most[0], fromIndex: most[1].index, id: most[1].ids.pop()! });
+        claims.push({ index: claimant.index, tenant: claimant.tenant, from: most[0], fromIndex: most[1].index, id: most[1].ids.pop()!, rounds: 0 });
         claimed = true;
       }
     }
     return claims;
+  }
+
+  /** Gives slot `id` of `tenant` back to the state, which `settle` waits for; `then` once it is back, or wasn't taken. */
+  private giveBack(tenant: string, id: string, then?: () => void): void {
+    const releasing: Promise<void> = this.state
+      .release(tenant, id)
+      .catch(() => {})
+      .finally(() => {
+        this.releasing.delete(releasing);
+        then?.();
+      });
+    this.releasing.add(releasing);
   }
 
   private grant(waiter: Waiter): void {
@@ -408,14 +430,7 @@ export class Limiter {
         released = true;
         clearInterval(renewal);
         this.flying--;
-        const releasing: Promise<void> = this.state
-          .release(tenant, id)
-          .catch(() => {})
-          .finally(() => {
-            this.releasing.delete(releasing);
-            void this.pump();
-          });
-        this.releasing.add(releasing);
+        this.giveBack(tenant, id, () => void this.pump());
       },
     });
   }

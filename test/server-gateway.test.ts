@@ -1315,6 +1315,53 @@ describe("the gateway's queue", () => {
     assert.equal(limiter.queued, 53 + 8);
   });
 
+  it("keeps a slot back for a few rounds at most, though the other tenant goes on having more waiting than a round asks for", async () => {
+    // Nothing renews the lease of a slot kept back, so it isn't left so for as long as the other's requests
+    // last: with room for all, the 8 kept back are the flood's again within a few rounds.
+    const held = { flood: 0, other: 0 };
+    const want = (tenant: "flood" | "other") => void limiter.acquire(tenant).then((admission) => "release" in admission && held[tenant]++);
+    let let_ = 0;
+    let asked = 0;
+    /** At each round trip's first answer: the slots the state has let that no request has, and the other's requests through. */
+    const idle: { slots: number; other: number }[] = [];
+    let trip = -1;
+    const { state, trips, released } = distant((tenant) => {
+      if (trips.length - 1 !== trip) idle[(trip = trips.length - 1)] = { slots: let_ - released.length - held.flood - held.other, other: held.other };
+      if (tenant === "flood" && ++asked === 16) for (let i = 0; i < 400; i++) want("other");
+      let_++;
+      return 0;
+    });
+    const limiter = new Limiter({ global: { concurrent: 10_000 }, maxWaitMs: 5000 }, state);
+    closing.push(() => limiter.close());
+    for (let i = 0; i < 400; i++) want("flood");
+    await until(() => held.flood + held.other === 800, "all to be let through");
+    assert.deepEqual(released, []);
+    assert.equal(limiter.queued, 0);
+    assert.equal(idle[5].slots, 8, "the round the other came in keeps 8 of its 16 back");
+    const freed = idle.findIndex(({ slots }, n) => n > 5 && slots === 0);
+    assert.ok(freed > 5 && freed <= 11, `the slots were kept back for ${freed - 5} rounds`);
+    assert.ok(idle[freed].other < 300, `the other still had most of its requests waiting then (${idle[freed].other} through)`);
+    assert.ok(idle.slice(freed).every(({ slots }) => slots === 0), "and none was kept back after");
+  });
+
+  it("waits, as it closes, for a slot it is giving back for a request that left", async () => {
+    let back!: () => void;
+    const { state } = distant(() => 0);
+    state.release = () => new Promise<void>((done) => (back = done));
+    const limiter = new Limiter({ global: {}, maxWaitMs: 5000 }, state);
+    const gone = new AbortController();
+    const leaving = limiter.acquire("acme", gone.signal);
+    gone.abort();
+    await leaving;
+    await until(() => back !== undefined, "the slot to be on its way back");
+    let settled = false;
+    const settling = limiter.settle(2000).then(() => (settled = true));
+    await new Promise((done) => setTimeout(done, 50));
+    assert.equal(settled, false, "the slot is not back yet");
+    back();
+    await settling;
+  });
+
   it("loses no slot to a request that claims one and is at its own tenant's limit", async () => {
     // The other tenant has its one request in flight already: the slot the flood gives up for its second
     // is no use to it, and is the flood's again with the next round.
