@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { type Client, type Listener, Pool, type PoolStats, redactUrl, type Row } from "./pg.ts";
+import { type Listener, Pool, type PoolStats, redactUrl, type Row } from "./pg.ts";
 import {
   type Answer,
   type Approval,
@@ -8,16 +8,15 @@ import {
   type ClaimTerms,
   type Changes,
   type Cap,
+  CAPS,
   COUNT_PENDING,
   COUNT_TASKS,
   type Counts,
   countsOf,
   type DatabasePool,
   ENDED,
-  expired,
   type Idempotency,
   IDEMPOTENCY_MS,
-  idempotent,
   type Given,
   isoDay,
   json,
@@ -136,12 +135,21 @@ const NOTIFY_DONE = `SELECT id, pg_notify('${EVENTS}', json_build_object('task',
 const IDS = "SELECT json_array_elements_text($1::json)";
 
 /**
- * A CTE with the task an event or an approval is for ($1), if it still keeps them: none for a purged task,
- * so nothing is stored for it, silently, as for a seq already kept. FOR KEY SHARE is the lock the insert's
- * foreign key takes on the task anyway: a purge (FOR UPDATE) waits for it and it for a purge, and it then
- * sees the task purged; a renewal of the task's lease doesn't wait for it, as it would for FOR SHARE.
+ * Whether a task still takes events and approvals: not once it has ended (so nor once it is purged). A run's
+ * own are all written before its outcome is; one that comes after is from a replica that lost its lease on
+ * the task (frozen, or cut off from the database, for longer than a lease), which another ended, and whose
+ * streams have said done.
  */
-const LIVE = "live AS (SELECT id FROM tasks WHERE id = $1 AND purged IS NULL FOR KEY SHARE)";
+const TAKES = "ended IS NULL AND purged IS NULL";
+/**
+ * A CTE with the task an approval is for ($1), if it still takes them: none for a task that ended, so
+ * nothing is stored for it, silently, as for one already kept. FOR KEY SHARE is the lock the insert's
+ * foreign key takes on the task anyway: a purge (FOR UPDATE) waits for it, and so does the end of a task
+ * whose lease ran out (expire), and it for them, and it then sees the task ended; a renewal of the task's
+ * lease doesn't wait for it, as it would for FOR SHARE, nor does its own replica's end of it (finish), which
+ * comes after the run's writes.
+ */
+const LIVE = `live AS (SELECT id FROM tasks WHERE id = $1 AND ${TAKES} FOR KEY SHARE)`;
 /** What a purge leaves of a task's row, but for its spec: see Store.purge. */
 const BLANK = "prompt = '', error = NULL, stats = NULL, result = NULL, result_truncated = false, outputs = NULL";
 
@@ -171,6 +179,58 @@ const shifted = (sql: string, by: number) => sql.replace(/\$([2-9])/g, (_, n: st
 const STANDING = `SELECT (${USED.maxQueued}) AS queued, (SELECT count(*) FROM tasks WHERE tenant = $1 AND status = 'running') AS running,
   (${USED.tasksPerDay}) AS tasks_today, (${shifted(USED.usdPerDay, 2)}) AS usd_today, (${shifted(USED.usdPerMonth, 3)}) AS usd_this_month`;
 
+/** A sum of USD to the nanodollar, as roundUsd rounds it: the figure a refusal reports is the one the insert was decided by. */
+const nano = (usd: string) => `floor((${usd}) * 1e9 + 0.5) / 1e9`;
+/** The columns a create gives a task; the rest are their defaults. */
+const NEW_TASK = "id, tenant, prompt, spec, model, status, created";
+
+/**
+ * A create with an Idempotency-Key, after the tenant's lock is taken: the key's row ($1 the tenant, $2 the
+ * key) is deleted if it has run out (made at $3 or before) or its task is gone, so the key is free again,
+ * and what is left for the admission to find is a key that holds. Committed with a refusal too.
+ */
+const STALE_KEY = "DELETE FROM idempotency i WHERE tenant = $1 AND key = $2 AND (created <= $3 OR NOT EXISTS (SELECT 1 FROM tasks WHERE id = i.task))";
+
+/**
+ * A create, after the tenant's lock is taken (and STALE_KEY, with a key): the statement and its parameters.
+ * One statement, so one snapshot, and a statement of its own after the lock's, so it sees what the create
+ * before this one committed. It answers one row:
+ *  - `used`: what the tenant has used of each cap that is set, a column by the cap's name, as USED counts
+ *    it. Only those: the statement is planned under the lock, each time, and each count is work under it.
+ *  - `admitted`: the task, made if the tenant is under every one of them, or the row's task columns null.
+ *  - with a key, `replay`: the task the key made, if it holds, `replayed` its body's hash. No task is made
+ *    then, whatever the counts say: a retry of a create that was made isn't a new one for the queue or the
+ *    quotas. Else `kept` records the key with the task admitted. Not an upsert: a key already there would
+ *    be a fault in the above, and fails the create, task and all.
+ */
+function admission(tenant: string, id: string, { prompt, ...rest }: TaskSpec, caps: Caps, idem?: Idempotency): [string, unknown[]] {
+  const params: unknown[] = [tenant];
+  const $ = (value: unknown) => `$${params.push(value)}`;
+  /** One of USED's statements with its bounds, $2 on, as parameters of this one. */
+  const bound = (sql: string, ...bounds: unknown[]) => sql.replace(/\$([2-9])/g, (_, n: string) => $(bounds[Number(n) - 2]));
+  const { day, dayStart, nextDay, monthStart, nextMonth } = periods(caps.now);
+  const counts: Record<Cap, () => string> = {
+    maxQueued: () => `(${USED.maxQueued})`,
+    tasksPerDay: () => `(${bound(USED.tasksPerDay, dayStart, nextDay)})`,
+    usdPerDay: () => nano(bound(USED.usdPerDay, day)),
+    usdPerMonth: () => nano(bound(USED.usdPerMonth, isoDay(monthStart), isoDay(nextMonth))),
+  };
+  const set = CAPS.filter((cap) => caps[cap] !== undefined);
+  const used = `used AS (SELECT ${set.map((cap) => `${counts[cap]()} AS "${cap}"`).join(", ")})`;
+  const under = set.map((cap) => `"${cap}" < ${$(caps[cap])}::float8`);
+  // Created at the caps' `now`, the clock the quotas' days are read from, so it is counted on the day they say.
+  const now = $(caps.now);
+  const task = `SELECT ${$(id)}::text, $1::text, ${$(prompt)}::text, ${$(json(rest))}::json, ${$(rest.model ?? null)}::text, 'queued', ${now}::timestamptz FROM used`;
+  if (!idem) {
+    const admitted = `admitted AS (INSERT INTO tasks (${NEW_TASK}) ${task} WHERE ${under.join(" AND ") || "true"} RETURNING *)`;
+    return [`WITH ${used}, ${admitted} SELECT used.*, admitted.* FROM used LEFT JOIN admitted ON true`, params];
+  }
+  const replay = `replay AS (SELECT i.hash AS replayed, t.* FROM idempotency i JOIN tasks t ON t.id = i.task WHERE i.tenant = $1 AND i.key = ${$(idem.key)})`;
+  const admitted = `admitted AS (INSERT INTO tasks (${NEW_TASK}) ${task} WHERE ${[...under, "NOT EXISTS (TABLE replay)"].join(" AND ")} RETURNING *)`;
+  const kept = `kept AS (INSERT INTO idempotency (tenant, key, hash, task, created) SELECT $1, ${$(idem.key)}::text, ${$(idem.hash)}::text, id, ${now} FROM admitted)`;
+  return [`WITH ${replay}, ${used}, ${admitted}, ${kept} SELECT used.*, task.* FROM used LEFT JOIN (TABLE replay UNION ALL SELECT NULL, * FROM admitted) task ON true`, params];
+}
+
 /**
  * A claim, after the claims' lock is taken: the running tasks counted, and the tenant's ($1) oldest queued
  * task made running if fewer run than the service's cap ($4) and fewer of the tenant's than its own ($5).
@@ -193,8 +253,10 @@ export class PostgresStore implements Store {
   private listener: Listener;
   private region?: string;
   /** The events to write together (addEvent), and whether a batch of them is being written. */
-  private pending: { task: string; seq: number; json: string; stored: () => void; failed: (err: unknown) => void }[] = [];
+  private pending: { task: string; seq: number; json: string; stored: (taken: boolean) => void; failed: (err: unknown) => void }[] = [];
   private flushing = false;
+  /** What is made a few at a time in this process (turn, below): how many more may begin, and those that wait to. */
+  private lines = new Map<string, { free: number; waiting: { go: () => void; timer?: NodeJS.Timeout }[] }>();
 
   private constructor(pool: Pool, listener: Listener, region?: string) {
     this.pool = pool;
@@ -274,41 +336,83 @@ export class PostgresStore implements Store {
   createTask(tenant: string, spec: TaskSpec): Promise<Task>;
   createTask(tenant: string, spec: TaskSpec, caps: Caps, idem?: Idempotency): Promise<Task | Refusal | Replay>;
   async createTask(tenant: string, spec: TaskSpec, caps?: Caps, idem?: Idempotency): Promise<Task | Refusal | Replay> {
-    const { prompt, ...rest } = spec;
-    // With caps, created at their `now`, the clock the quotas' days are read from, so it is counted on the
-    // day they say; without, at the database's.
-    const insert = async (db: Client) => {
-      const { rows } = await db.query("INSERT INTO tasks (id, tenant, prompt, spec, model, status, created) VALUES ($1, $2, $3, $4, $5, 'queued', coalesce($6, now())) RETURNING *", [newTaskId(this.region), tenant, prompt, json(rest), spec.model ?? null, caps?.now ?? null]);
+    if (!caps) {
+      // No caps, so no clock of theirs: created at the database's.
+      const { prompt, ...rest } = spec;
+      const { rows } = await this.pool.query(`INSERT INTO tasks (${NEW_TASK}) VALUES ($1, $2, $3, $4, $5, 'queued', now()) RETURNING *`, [newTaskId(this.region), tenant, prompt, json(rest), spec.model ?? null]);
       return toTask(rows[0]);
+    }
+    // The tenant's lock is held to the transaction's end, so the counts and the insert are one replica's at
+    // a time, for this tenant. The statements are sent together and the server commits after the last
+    // without waiting for this process, as a claim's are: made a statement at a time (the lock, the key,
+    // each count, the insert, the key's, the commit), a create held the lock through each of its replica's
+    // turns to read a reply, and every other create of the tenant's, on any replica, waited for those.
+    const statements: [string, unknown[]][] = [[`SELECT pg_advisory_xact_lock(${CREATE_LOCK}, hashtext($1))`, [tenant]]];
+    if (idem) statements.push([STALE_KEY, [tenant, idem.key, new Date(caps.now.getTime() - IDEMPOTENCY_MS)]]);
+    statements.push(admission(tenant, newTaskId(this.region), spec, caps, idem));
+    const create = async (): Promise<Task | Refusal | Replay> => {
+      const [row] = (await this.pool.together(statements)).at(-1)!.rows;
+      if (idem && row.replayed !== null) return { replay: toTask(row), same: row.replayed === idem.hash };
+      if (row.id !== null) return toTask(row);
+      // No task: the tenant is at a cap, and the row has what was counted of each.
+      const refused = refusal(caps, (cap) => Number(row[cap]));
+      if (!refused) throw new Error("The database made no task, and counted the tenant at none of its caps");
+      return refused;
     };
-    if (!caps) return insert(this.pool);
-    return this.pool.transaction(async (db) => {
-      // Held to the transaction's end, so the counts and the insert are one replica's at a time, for this
-      // tenant; each count is a statement of its own, which sees what the last insert committed.
-      await db.query(`SELECT pg_advisory_xact_lock(${CREATE_LOCK}, hashtext($1))`, [tenant]);
-      if (idem) {
-        // Under the tenant's lock, so two creates with one key can't both find it unused.
-        const [row] = (await db.query(idempotent("$1", "$2"), [tenant, idem.key])).rows;
-        // Before the caps: a retry of a create that was made isn't a new task for the queue or the quotas.
-        if (row && row.id !== null && !expired(row.idem_created as Date, caps.now)) return { replay: toTask(row), same: row.idem_hash === idem.hash };
-        // Run out, or its task is gone: the key is free again.
-        if (row) await db.query("DELETE FROM idempotency WHERE tenant = $1 AND key = $2", [tenant, idem.key]);
-      }
-      const { day, dayStart, nextDay, monthStart, nextMonth } = periods(caps.now);
-      const one = async (sql: string, ...params: unknown[]) => Number(Object.values((await db.query(sql, [tenant, ...params])).rows[0])[0]);
-      const used = {
-        maxQueued: caps.maxQueued === undefined ? 0 : await one(USED.maxQueued),
-        tasksPerDay: caps.tasksPerDay === undefined ? 0 : await one(USED.tasksPerDay, dayStart, nextDay),
-        usdPerDay: caps.usdPerDay === undefined ? 0 : await one(USED.usdPerDay, day),
-        usdPerMonth: caps.usdPerMonth === undefined ? 0 : await one(USED.usdPerMonth, isoDay(monthStart), isoDay(nextMonth)),
-      };
-      const refused = refusal(caps, (cap) => used[cap]);
-      if (refused) return refused;
-      const task = await insert(db);
-      // Not an upsert: a key already there would be a fault in the above, and fails the create, task and all.
-      if (idem) await db.query("INSERT INTO idempotency (tenant, key, hash, task, created) VALUES ($1, $2, $3, $4, $5)", [tenant, idem.key, idem.hash, task.id, caps.now]);
-      return task;
-    });
+    // The tenant's turn first: its creates that wait for it take none of the places of all the tenants'.
+    // (One of its own at a time where the pool is so small that two would be all the tenants' places.)
+    const all = Math.max(1, this.pool.max - 2);
+    return this.turn(`tenant ${tenant}`, all > 2 ? 2 : 1, () => this.turn("creates", all, create));
+  }
+
+  /**
+   * Runs a create in its turn: as one of two of its tenant's in this process (`line` is the tenant's), and
+   * then as one of all but two of the pool's connections' worth of creates (the line of them all). The
+   * database makes a tenant's creates one at a time anyway, under the tenant's lock, and each that waits
+   * for the lock there holds one of the pool's connections meanwhile. When a create was a transaction made
+   * a statement at a time, a replica that froze in the middle of one held that lock until it woke, or
+   * until the database ended its transaction a minute on (one of a release before this still does), and the
+   * tenant's creates that came to another replica meanwhile, its clients' retries among them, soon held
+   * every connection of that replica's pool: its renewals of its leases and its runs' events and outcomes
+   * waited for one behind them, and past a lease its tasks were ended as a gone replica's, a live one's and
+   * every tenant's (bench/service-chaos.ts found it). Now two of a tenant's creates are in the database, one
+   * in its transaction and one that waits for the lock, so that the lock is passed on as it was, without a
+   * turn of this process between, and the rest wait here, in the order they came; and as a frozen replica
+   * may hold several tenants' locks, the creates of all the tenants leave two connections alone, one for
+   * the round of renewals and one for the runs' writes (with a pool of four or fewer, where two of a tenant's
+   * would be all the creates', one of a tenant's is in the database at a time). A create waits here for as long as a query waits
+   * for a connection at most, in each line, past which it fails as that query does. The two connections are
+   * the scheduler's during a burst of creates too, which took them all before: fewer are made a second
+   * then, and the tasks run meanwhile (docs/server.md, What the service itself takes).
+   */
+  private async turn<T>(name: string, atOnce: number, create: () => Promise<T>): Promise<T> {
+    let line = this.lines.get(name);
+    if (!line) this.lines.set(name, (line = { free: atOnce, waiting: [] }));
+    const { waiting } = line;
+    if (line.free > 0) line.free--;
+    else {
+      const ms = this.pool.acquireTimeoutMs;
+      // Its turn is given to it by a create that ends (below).
+      await new Promise<void>((go, fail) => {
+        const waiter = { go, timer: undefined as NodeJS.Timeout | undefined };
+        // A plain error, as the pool's for a connection that didn't come: a caller may try again.
+        if (ms > 0) {
+          waiter.timer = setTimeout(() => {
+            waiting.splice(waiting.indexOf(waiter), 1);
+            fail(new Error(`the creates before this one (${name}) weren't over within ${ms} ms`));
+          }, ms);
+        }
+        waiting.push(waiter);
+      });
+    }
+    try {
+      return await create();
+    } finally {
+      const next = waiting.shift();
+      clearTimeout(next?.timer);
+      if (next) next.go();
+      else if (++line.free === atOnce) this.lines.delete(name);
+    }
   }
 
   async task(id: string): Promise<Task | undefined> {
@@ -356,17 +460,30 @@ export class PostgresStore implements Store {
   }
 
   async renew(ids: string[], owner: string, leaseMs: number): Promise<{ id: string; cancel: boolean }[]> {
+    // The tasks are locked first, in the order of their ids, as the end of lapsed tasks locks them (expire):
+    // a replica that was frozen or cut off for a lease renews as it wakes, while another's round ends those
+    // very tasks, and an UPDATE alone locks the rows as it comes on them, so each held one the other waited
+    // for until Postgres failed one of them ("deadlock detected", after a second). FOR NO KEY UPDATE is the
+    // lock the UPDATE takes anyway: an event's write (LIVE, above) still doesn't wait for a renewal.
     const { rows } = await this.pool.query(
-      `UPDATE tasks SET lease_until = now() + $3 * interval '1 millisecond' WHERE id IN (${IDS}) AND owner = $2 AND status = 'running' RETURNING id, cancel_requested`,
+      `WITH mine AS (SELECT id FROM tasks WHERE id IN (${IDS}) AND owner = $2 AND status = 'running' ORDER BY id FOR NO KEY UPDATE)
+       UPDATE tasks SET lease_until = now() + $3 * interval '1 millisecond' WHERE id IN (SELECT id FROM mine) RETURNING id, cancel_requested`,
       [json(ids), owner, leaseMs],
     );
     return rows.map((row: Row) => ({ id: String(row.id), cancel: row.cancel_requested === true }));
   }
 
   async expire(error: string, graceMs = 0): Promise<string[]> {
-    // The database's clock, not the replicas', says when a lease ran out.
+    // The database's clock, not the replicas', says when a lease ran out. The tasks are locked first, FOR
+    // UPDATE, which the UPDATE wouldn't take by itself (it changes no key): their replica may not be gone but
+    // frozen, or cut off, and back as this is done, and a write of its run's events that is under way is
+    // waited for, as one that comes now waits for this and then stores nothing (LIVE, above). So a task that
+    // has ended has all the events it will ever have. In the order of their ids, as a batch of events locks
+    // its tasks and a renewal its own (renew), so none of them waits for another while it holds what that
+    // one needs.
     const { rows } = await this.pool.query(
-      `WITH done AS (UPDATE tasks SET status = 'error', error = $1, ended = now() WHERE status = 'running' AND (lease_until IS NULL OR lease_until < now() - $2 * interval '1 millisecond') RETURNING ${DONE}), ${ledger()} ${NOTIFY_DONE}`,
+      `WITH gone AS (SELECT id FROM tasks WHERE status = 'running' AND (lease_until IS NULL OR lease_until < now() - $2 * interval '1 millisecond') ORDER BY id FOR UPDATE),
+         done AS (UPDATE tasks SET status = 'error', error = $1, ended = now() WHERE id IN (SELECT id FROM gone) RETURNING ${DONE}), ${ledger()} ${NOTIFY_DONE}`,
       [error, graceMs],
     );
     return rows.map((row) => String(row.id));
@@ -401,7 +518,7 @@ export class PostgresStore implements Store {
   // written by one statement, one batch at a time, and those that come while it runs make the next: one run
   // alone still has each of its events committed by itself, and many share a commit. Each is stored, for its
   // caller, only once its batch is committed.
-  addEvent(task: string, seq: number, event: object): Promise<void> {
+  addEvent(task: string, seq: number, event: object): Promise<boolean> {
     return new Promise((stored, failed) => {
       this.pending.push({ task, seq, json: JSON.stringify(event), stored, failed });
       if (this.pending.length === 1 && !this.flushing) setImmediate(() => void this.flush());
@@ -416,8 +533,8 @@ export class PostgresStore implements Store {
       while (this.pending.length) {
         const batch = this.pending.splice(0, EVENT_BATCH);
         try {
-          await this.write(batch);
-          for (const { stored } of batch) stored();
+          const live = await this.write(batch);
+          for (const { task, stored } of batch) stored(live.has(task));
         } catch (err) {
           if (batch.length === 1) {
             batch[0].failed(err);
@@ -425,7 +542,7 @@ export class PostgresStore implements Store {
           }
           // One event the database refuses (a seq no integer holds, say, from a run that writes its own
           // events) must not fail the other runs' with it: each is written alone, and fails alone.
-          await Promise.all(batch.map((one) => this.write([one]).then(one.stored, one.failed)));
+          await Promise.all(batch.map((one) => this.write([one]).then((live) => one.stored(live.has(one.task)), one.failed)));
         }
       }
     } finally {
@@ -434,18 +551,26 @@ export class PostgresStore implements Store {
   }
 
   /**
-   * One statement for a batch of events. The tasks' rows are locked in the order of their ids, so two batches
-   * (two replicas') never wait on each other; nothing is stored for a purged task, or for one the store
-   * doesn't have.
+   * One statement for a batch of events: the tasks among them that still take events (TAKES, above). Their
+   * rows are locked in the order of their ids, so two batches (two replicas') never wait on each other;
+   * nothing is stored for a task that has ended, or for one the store doesn't have. Each event kept is
+   * announced, all of them counted in one row that the tasks are read beside. Whether a task has ended is
+   * read from its row once it is locked, and asked of it after, not where the rows are looked for: with
+   * `ended IS NULL` there, on a table the database has counted nothing of yet (a new deployment's, a
+   * benchmark's), it expected one row of the scan and compared every task with every event of the batch: 15
+   * ms for the tasks of a batch of 40 among 2,000, where this takes 0.5 as the statement before it did.
    */
-  private async write(batch: { task: string; seq: number; json: string }[]): Promise<void> {
-    await this.pool.query(
+  private async write(batch: { task: string; seq: number; json: string }[]): Promise<Set<string>> {
+    const { rows } = await this.pool.query(
       `WITH input (task, seq, json) AS (VALUES ${batch.map((_, i) => `($${3 * i + 1}::text, $${3 * i + 2}::integer, $${3 * i + 3}::text)`).join(", ")}),
-         live AS (SELECT id FROM tasks WHERE id IN (SELECT task FROM input) AND purged IS NULL ORDER BY id FOR KEY SHARE),
-         added AS (INSERT INTO events (task, seq, json) SELECT input.task, input.seq, input.json FROM input JOIN live ON live.id = input.task ON CONFLICT DO NOTHING RETURNING task, seq)
-       SELECT pg_notify('${EVENTS}', json_build_object('task', task, 'seq', seq)::text) FROM added`,
+         held AS (SELECT id, ended FROM tasks WHERE id IN (SELECT task FROM input) AND purged IS NULL ORDER BY id FOR KEY SHARE),
+         live AS (SELECT id FROM held WHERE ended IS NULL),
+         added AS (INSERT INTO events (task, seq, json) SELECT input.task, input.seq, input.json FROM input JOIN live ON live.id = input.task ON CONFLICT DO NOTHING RETURNING task, seq),
+         announced AS (SELECT count(pg_notify('${EVENTS}', json_build_object('task', task, 'seq', seq)::text)) AS n FROM added)
+       SELECT live.id FROM announced LEFT JOIN live ON true`,
       batch.flatMap(({ task, seq, json }) => [task, seq, json]),
     );
+    return new Set(rows.flatMap((row) => (row.id === null ? [] : [String(row.id)])));
   }
 
   async events(task: string, after = 0, limit?: number, bytes?: number): Promise<{ seq: number; event: object }[]> {

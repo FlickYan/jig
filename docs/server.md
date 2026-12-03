@@ -353,7 +353,10 @@ crashed, was killed, or lost the database) and is marked `error` by whichever re
 renews its own; it isn't run again, since its workspace is half changed, and what was still queued runs. So
 a crashed service's tasks end up to `leaseSeconds` after it is gone, and a service that restarts ends them
 in its first round, a third of `leaseSeconds` after it starts. A replica that finds it no longer holds a
-task it runs (its lease ran out while the database was away) stops the run. After a round of renewals that
+task it runs (its lease ran out while the database was away, or while the replica was frozen) stops the
+run: at its next round of renewals, or at the run's next event if that comes first, as the store keeps no
+event, approval or outcome for a task that has ended, whoever writes it. So a task that has ended has all
+the events it will ever have, which its streams count on when they say `done`. After a round of renewals that
 failed, or that took longer than two thirds of `leaseSeconds` (its queries hung while the database was cut
 off, and went through once it came back), a replica's next round that gets through in time renews its
 leases and ends no task; the round after ends those whose lease ran out. A replica that starts ends no task
@@ -438,10 +441,25 @@ A run's events are stored and announced (`NOTIFY jig_events`), so a stream
 through any replica gets them as they come; a cancel through a replica that doesn't run the task marks it
 and announces it (`jig_cancel`), and the one that runs it stops it, or finds the mark when it renews its
 leases. While a replica's connection that hears these is lost, its streams read the database every second,
-and it connects again. Each connection asks the server to end a transaction left idle for over a minute
-(`idle_in_transaction_session_timeout`), so a replica that freezes or is cut off while it holds a tenant's
-lock on its new tasks (a create is several statements under it) holds up that tenant's creates through the
-others for that long at most, not until the server's TCP keepalive notices. A
+and it connects again. A create is sent the same way as a claim: the tenant's lock on its new tasks, the
+look for its `Idempotency-Key`, the counts of its caps and the insert go to the database together, and it
+commits without waiting for the replica, so a replica that is busy, or frozen, in the middle of a create
+holds up no other's creates for that tenant, and the database gives up on a create that waits too long
+before its replica does. A create that was sent is made though its replica died before answering: the
+client that had no answer posts again, with its `Idempotency-Key` if it wants one task. The transactions
+still made a statement at a time (a tenant's API keys replaced, a task purged) are ended by the server once
+left idle for over a minute (`idle_in_transaction_session_timeout`, which each connection asks for), so a
+replica that freezes or is cut off in one holds its locks that long at most, not until the server's TCP
+keepalive notices. A tenant's creates wait for each other all the same, under its lock, and a replica has
+two of a tenant's in the database at a time, one at work or waiting for the lock and one behind it; the
+rest wait in the replica itself, in the order they came, each for as long as a query waits for a
+connection at most (below), once for its tenant's turn, once for the replica's and once for the
+connection, so three times that at worst; and the creates of all its tenants together leave two of its
+pool's connections alone. So whatever holds a tenant's lock (a replica of a release before this one,
+frozen in a create it made a statement at a time, held it for up to that minute), the other tenants' tasks
+are still made through the replica, its leases renewed and its runs' events and outcomes stored: a pool
+that one tenant's waiting creates filled had the replica's own tasks ended as a gone replica's, past a
+lease. (With a pool of four or fewer, one of a tenant's creates is in the database at a time.) A
 replica that crashes leaves its runs going until another ends its tasks as `error`, once their leases run
 out, and stops their Jobs or containers (above); the others go on. A database that all of them lose for
 longer than a lease ends none of their tasks: once it is back, each waits a round of renewals before it
@@ -451,7 +469,9 @@ second, and a cancel is found as leases are renewed.
 
 Each replica opens at most 10 connections to Postgres (and one more, which listens), and a query waits for
 one while all are in use, 10 seconds at most: past that it fails as one that took too long does, so the
-scheduler tries it again within its lease's deadline rather than wait on, and a request gets a 500.
+scheduler tries it again within its lease's deadline rather than wait on, and a request gets a 500. A
+create that waits its turn behind its tenant's others, or behind all the tenants', fails likewise after as
+long.
 `"databasePool": {"max": 20, "acquireTimeoutMs": 5000}` sets both (`max` 1 to 1,000, `acquireTimeoutMs`
 100 to 600,000; no other key); it is only for a Postgres database. Count `max` plus one per replica against
 the server's `max_connections`. `jig_service_db_pool_connections` (Metrics and logs) shows the connections
@@ -1150,11 +1170,16 @@ streamed reply counting until it ends); `tenants` sets them per tenant, `tenantD
 the same fields at the top of `limits` hold for all tenants together, where `concurrent` is the most the
 gateway sends upstream at once. Any left out is no limit. A request over a limit waits for its turn in a
 queue that serves the tenants in turn, a request of each, so a tenant with a thousand requests waiting
-delays another tenant's request by one slot at most; or, when there was room for more and the gateway had
-asked for several of the tenant's slots at once (16 at most, see "What the gateway itself takes"), by
-those it had already asked for when the other's request came, which matters when they were the last of
-the room. After `maxWaitMs` (30 seconds by default) it gets 429 with `retry-after`, and jig's SDK waits
-that long and tries again, twice at most.
+delays another tenant's request by one slot at most. While there is room the gateway asks for several of
+a tenant's slots at once (16 at most, see "What the gateway itself takes"), and of those it keeps back
+the ones that another tenant's requests, come meanwhile, would have had in their turns: every other one,
+while the other has requests waiting. With room left for those requests too the slots are the first
+tenant's after all, one question to the state later, and with none they are given up to them. That is
+so of the requests of all tenants in flight (`concurrent` at the top of `limits`). Of the rate for all
+tenants (`requestsPerMinute` there) the requests already asked for keep what they took, as a token can't
+be given back: the other's request then waits for the next one, 60/`requestsPerMinute` seconds, and has
+it before any more of the first tenant's. After `maxWaitMs` (30 seconds by default) a waiting request gets 429 with
+`retry-after`, and jig's SDK waits that long and tries again, twice at most.
 
 **Quotas.** `dailyUsd` and `monthlyUsd`, in `tenantDefaults` or a tenant's own entry in `tenants` (not at
 the top of `limits`, and above 0 where given), are the most a tenant may spend in a UTC day and in a UTC
@@ -1397,10 +1422,37 @@ however much room the limits left: with calls arriving faster than that, every c
 and the asking again that each arrival and each reply's end set off cost CPU besides. Now a round asks for
 a request of each tenant at once, in the order of the turns, and for twice as many as the last (16 of a
 tenant at most) once a round has let through all it asked for, back to one at the first that must wait;
-Redis answers in the order it is asked, so the slots go to the same requests as before, but for a request
-of another tenant that comes while a round is with Redis: the slots that round asked for are the first
-tenant's, where before only one was, and the next is the other's. The gain is there while every request
-of a round is let through: with any tenant waiting at a limit the rounds are of one request of each tenant,
+Redis answers in the order it is asked, so the slots go to the same requests as before, but for the
+requests of another tenant that come while a round is with Redis: that round's slots were all let to the
+first tenant, where one at a time only one would have been before the other's turn. So of a round's slots
+the gateway keeps back those that such requests would have had in their turns (of 16, with one other
+tenant, 8 at most), and the next round asks for those requests: each that finds no room for all tenants
+has a slot given up for it (the give-back and the request sent together, so only another gateway's
+request, or the tenant's own limit, can come between; the first tenant asks again after the other's
+turn); while they are all let through and the other tenant has more waiting than a round asks for, the
+slots stay kept back for those; and otherwise they go on to the first tenant's requests, a round trip
+later than they would have.
+
+Against the queue as it was when it asked for one slot at a time, with a
+state that answers after 2 ms, 127 calls in flight allowed in all and 300 requests of one tenant, none
+ending: another tenant's request that comes while the round that takes the last 16 slots is on its way
+was left waiting for a reply's end by the rounds as they first were, and is now let through 7 ms after
+it came (two round trips and the give-back), the first tenant holding 126; five such requests are all
+let through, the first tenant holding 122; of 20 that come when the first tenant holds 95, 16 are, and
+of 40 that come when it holds 63, 32, the first tenant holding 111 and 95: in each case what the queue
+of one question at a time lets each hold (before this, 8 and 24 of the other's, the first tenant
+holding 119 and 103). Over 300 such cases drawn at random with one other tenant, each tenant ends
+within one slot of what that queue lets it hold (before: up to 8 off); with two other tenants that come
+in the same round trip, 245 of 300 end the same and the rest within 3 slots, since a slot kept back
+for a tenant that had no need of it goes back to the first tenant, not to the third. What it costs is
+the round trip that a request waits whose slot is kept back while there is room, which only happens
+with several tenants: on the second load with four tenants and one gateway, three runs before and three
+after, turn about, the wait for a slot went from 2.9, 2.7 and 2.3 ms a call to 3.3, 3.4 and 3.1 ms, with
+1,664, 1,815 and 1,997 calls a second before and 1,804, 1,731 and 1,847 after, and 0.72, 0.66 and
+0.61 ms of CPU a call before and 0.67, 0.71 and 0.66 after; with one tenant nothing is kept back, and
+nothing moved (1,831, 1,877 and 1,870 calls a second before, 1,910, 1,686 and 1,819 after).
+
+The gain of asking for a round's slots at once is there while every request of a round is let through: with any tenant waiting at a limit the rounds are of one request of each tenant,
 as before, and what follows is the best case, one tenant and no cap reached. In an outage of Redis with
 `onStateError: "open"` every request of a round is a question that fails, so
 `jig_gateway_state_errors_total` grows faster than it did. On the second load with one tenant and one
@@ -1409,6 +1461,52 @@ a second became 1,607, 1,698 and 1,542; the wait for a slot 23, 21 and 23 ms a c
 and 3.1 ms; the gateway's CPU 1.02, 0.98 and 1.04 ms a call became 0.70, 0.72 and 0.73 ms. On the first
 load with one tenant, where calls come at half of what a gateway carries, the wait went from 2.6, 2.5 and
 1.9 ms a call to 1.3, 1.4 and 1.2 ms, and nothing else moved beyond what one run differs from the next.
+
+Under failure. `CHAOS=1 node bench/gateway-load.ts` runs the first load through two gateways on a Redis of
+its own (it starts `redis-server`, with nothing on disk; `JIG_TEST_REDIS_URL` is not used), the caps
+under what the clients ask for (24 in all and 9 a tenant, for 32 clients) so that calls wait for slots
+throughout, and `leaseMs` at 6 seconds. In turn it kills one gateway (SIGKILL) with replies in flight and
+starts it again, stops Redis (SIGSTOP) for 3 seconds, longer than a command waits, and lets it go on, and
+kills Redis and starts it again, empty. The clients do as jig does: a request that meets no gateway, or
+a 503, is sent again twice at most, after the reply's `retry-after`, to the other gateway as a Service
+would have it, and a reply that breaks off is asked for again, three times in all. It checks what this
+manual says must hold, and ends with status 1 otherwise:
+
+- A call is answered whole and byte for byte, or fails in its client's sight. A gateway that dies
+  mid-reply never sends the end of its chunked reply, so the client has a connection that broke, not a
+  short reply that ended; none of what ended as a whole reply differed from what the provider sent.
+- Redis has of each task's and tenant's spending no less than the replies that ended whole at their
+  clients while their gateway had its Redis, and no more than the provider sent whole. The replies a
+  killed gateway was passing on are not counted by anyone, and broke off at their clients; what Redis
+  had counted is gone with a Redis that restarts without a disk (below, under Deploying), and is counted
+  from nothing after.
+- The provider never holds more calls than the caps, but where they are documented to open: with
+  `open`, each replica's own caps beside those of Redis while it can't be reached; and after a Redis
+  that came back empty, the calls that were in flight then, which it no longer knows of, beside a cap's
+  worth of new ones, until they end (twice the caps at most, for as long as a reply lasts).
+- The killed gateway's slots are free within `leaseMs` of its death, a slot that a stall left taken
+  within `leaseMs` of its end, and when the calls are over no slot is taken in Redis, no gateway has a
+  call in flight or waiting, bursts of twice the caps reach exactly the caps, and no gateway has ended
+  but the one that was killed.
+
+Twenty-four runs with `closed` and twelve with `open` (`ON_STATE_ERROR=open`), on the 4 cores above: all
+of it held, and no call was given up after jig's tries (993 to 1,185 calls a run). The gateway's death
+broke off 8 to 16 replies and left 6 to 15 requests without a gateway for the 105 to 170 ms until the
+new one listened; the 8 to 16 slots it held (of the 24) were free 5.88 to 5.98 seconds after it died,
+the leases running from each call's admission, and until then the other gateway had the rest of the
+room, the provider holding 24 calls and 9 of a tenant at most. Through the stall each gateway's
+commands failed after 2 seconds; with `closed` 27 to 51 requests were answered 503 and went through on
+a later try, the caps held, and each gateway gave back 10 to 22 slots late, none left to expire. Redis
+ran what it had been sent once it went on: in the eighteen runs that looked for it, none of the replies
+that ended meanwhile (91 to 96 a run with `closed`, 121 to 128 with `open`) was missing from its
+counts, so "goes uncounted" above is what an outage can cost, and a stall that ends costs less. With
+`open` the provider held up to 32 calls at once through the stall (all the clients there were) and 13
+of a tenant. After Redis's restart, which took 12 to 25 ms, the provider held up to 32 calls and 13 of a
+tenant for the quarter second the forgotten ones lasted, and Redis then counted every reply that ended
+whole once the gateways had it back. What the runs did find was in the queue's change above, as first
+written: a request asked for again under the id of a slot kept back was answered that it had the slot,
+so two calls went on one, one call over the cap, in one run of fifteen and with no failure needed for
+it; a slot kept back now has an id that no waiting request asks under.
 
 ## Several regions
 
@@ -1541,12 +1639,12 @@ clients all in one process, 2,000 tasks, 64 running at a time (`concurrency` is 
 
 | | SQLite | Postgres | Postgres, two replicas |
 |---|---|---|---|
-| tasks made a second, none running (p99) | 1,690 (130 ms) | 630 (78 ms) | 720 (61 ms) |
-| tasks made a second while the others run (p99) | 1,640 (108 ms) | 670 (72 ms) | 600 (79 ms) |
-| tasks run to their end a second | 261 | 201 | 209 |
-| events stored a second | 5,200 | 4,000 | 4,200 |
-| `GET /v1/tasks/:id` a second (p99) | 3,100 (18 ms) | 3,300 (16 ms) | 3,600 (22 ms) |
-| a list of 100 a second (p99) | 940 (49 ms) | 1,060 (39 ms) | 1,310 (29 ms) |
+| tasks made a second, none running (p99) | 1,840 (121 ms) | 950 (99 ms) | 1,210 (45 ms) |
+| tasks made a second while the others run (p99) | 1,730 (109 ms) | 870 (61 ms) | 690 (81 ms) |
+| tasks run to their end a second | 267 | 252 | 242 |
+| events stored a second | 5,300 | 5,000 | 4,800 |
+| `GET /v1/tasks/:id` a second (p99) | 2,900 (22 ms) | 2,700 (22 ms) | 2,600 (17 ms) |
+| a list of 100 a second (p99) | 1,020 (44 ms) | 1,090 (38 ms) | 1,180 (31 ms) |
 
 (Each number is the median of three runs of the code as it is now, on that machine with nothing else at
 work; the befores and afters told below were measured as each change was made, some of them beside other
@@ -1598,12 +1696,12 @@ columns against each other, not as the most a machine does), the medians of thre
 
 | | 1 replica | 2 replicas | 3 replicas |
 |---|---|---|---|
-| one tenant: tasks made a second (p99) | 577 (103 ms) | 553 (101 ms) | 377 (129 ms) |
-| one tenant: tasks run to their end a second | 316 | 317 | 355 |
-| 8 tenants: tasks made a second (p99) | 1,417 (76 ms) | 1,033 (75 ms) | 933 (91 ms) |
-| 8 tenants: tasks run to their end a second | 444 | 405 | 423 |
-| 8 tenants: events stored a second | 8,900 | 8,100 | 8,500 |
-| 8 tenants: each replica's CPU, of one core | 61% | 39% | 30% |
+| one tenant: tasks made a second (p99) | 621 (99 ms) | 565 (117 ms) | 566 (109 ms) |
+| one tenant: tasks run to their end a second | 453 | 462 | 442 |
+| 8 tenants: tasks made a second (p99) | 1,341 (73 ms) | 1,298 (66 ms) | 1,253 (65 ms) |
+| 8 tenants: tasks run to their end a second | 460 | 408 | 448 |
+| 8 tenants: events stored a second | 9,200 | 8,200 | 9,000 |
+| 8 tenants: each replica's CPU, of one core | 58% | 33% | 29% |
 
 In every run each task succeeded, was started once, by one replica, and has its 20 events and one row in
 the usage ledger; the followed streams had each event once, in order, then `done`; and by the runners' own
@@ -1618,20 +1716,27 @@ the rate hangs on is in the database they share, where `pg_stat_activity`, read 
 of 3 replicas and 8 tenants, shows what waits:
 
 - A tenant's creates are made one at a time, under its lock, so that its caps are counted with the insert
-  (Quotas and usage): 5 connections on average wait for a tenant's lock, and 5 more are in a create's
-  transaction, between two statements, waiting for their replica to send the next. One tenant's creates
-  get slower as replicas are added (336 a second to 222) because the lock is then passed between
-  processes; 8 tenants' go on side by side, 550 to 800 a second.
+  (Quotas and usage), and each is a commit of its own, made under the lock: the one that holds it is at
+  work, six times in ten on its commit (`WALWrite`, `WALSync`), and behind it wait one more of the
+  tenant's from each replica, in the database, and the rest in their replicas (Several replicas, above).
+  So one tenant's creates go at the rate of commits made one after another, and no faster as replicas are
+  added (621 a second to 566), with more of the others' commits ahead of each in the log; 8 tenants' go on
+  side by side.
 - Postgres commits the transactions that announce something (`NOTIFY`: every batch of events, every task's
-  end) one at a time, behind a lock on its queue of notices (`Lock:object` in `pg_stat_activity`): 2
-  connections wait for it on average, and 2 more for the log to reach the disk (`WALWrite`, `WALSync`),
-  which each of those commits waits for in its turn. A run's events are written one after another, so
-  what a commit takes is what a run takes, and with a fixed number running, what the service does.
+  end) one at a time, behind a lock on its queue of notices (`Lock:object` in `pg_stat_activity`): 3
+  connections wait for it on average, more than for anything else, and 1 or 2 more for the log to reach
+  the disk, which each of those commits waits for in its turn. A run's events are written one after
+  another, so what a commit takes is what a run takes, and with a fixed number running, what the service
+  does. Announcing less would not shorten that wait: it is for the commit, one to a batch of events
+  whatever the batch announces, and a batch has no notice to spare, as no two of its events are one
+  task's (of 40,000 events in each of six such runs, none shared its batch with another of its task).
+  The same load with one notice for a task's events in a batch, tried three times beside three as it is,
+  had 3.2, 3.0 and 2.3 connections waiting there against 3.1, 3.4 and 2.7, and ended as many tasks.
 - A claim is one task and one commit under the claims' lock, which all replicas share, and a replica makes
   one at a time. With `concurrency` at 600 (and 4,000 tasks) no more than 230 ever ran at once, with tasks
   queued all the while, and 250 to 380 a second ended, by one replica or by three: the rate the claims
   went at.
-- The pool's 10 connections are all in use during the creates (some 35 queries waited for one at once, on
+- The pool's 10 connections are all in use during the creates (some 15 to 25 queries waited for one at once, on
   one replica), but a pool of 40 (`POOL=40`) ran no more: what a query waits for is behind the connection.
 
 Replicas are for surviving the loss of one, and for the room their machines give the runs (the local
@@ -1647,6 +1752,110 @@ the lock and the claim are sent together and the database commits without waitin
 replicas, above): 185 run at once, and the same load, run before and after three times each, went from 224
 tasks a second to 283 with one replica and 8 tenants, 224 to 276 with two and 201 to 277 with three (with
 one tenant, whose creates take most of the pool: 172 to 182, 153 to 188 and 194 to 215).
+
+A tenant's creates held each other back the same way. A create was a transaction made a statement at a
+time under the tenant's lock (the lock, the look for an `Idempotency-Key`, a count for each cap, the
+insert, the key's insert, the commit), and the lock was held through each of its replica's turns to read a
+reply: with 3 replicas and one tenant, some 25 of the 30 connections waited for the lock while the one
+holding it sat idle in its transaction half to three quarters of the time, waiting for its replica; with
+8 tenants 4 waited, and 5 or 6 more sat idle holding a lock each. Now a create is sent as one batch, as a claim
+is, and the database commits it without waiting for the replica: the lock, a statement that frees the key
+if it has run out or its task is gone, and one statement that looks for the key, counts the caps that are
+set, inserts the task if the key made none and the tenant is under each cap, and records the key. No
+connection sits idle in a create any more. The same load, before and after by turns, three times each
+beside other work: one tenant's tasks made a second went from 423, 307 and 462 to 701, 689 and 607 with
+one replica, from 373, 361 and 394 to 533, 490 and 471 with two, and from 333, 316 and 301 to 433, 414
+and 396 with three. 8 tenants' waited less for each other before, and gained less or nothing the runs
+can tell: 1,307, 1,015 and 1,169 to 1,232, 1,123 and 1,067 with one replica, 842, 847 and 853 to 856, 973
+and 1,189 with two, 764, 661 and 566 to 690, 868 and 1,044 with three.
+Creates take less of a replica's pool since, too: two of a tenant's are in the database at a time, and
+those of all the tenants leave two connections alone (Several replicas, above, and the next section for
+what it was made for). The scheduler's and the streams' queries then wait less for a connection behind the
+creates, and a burst of creates is made more slowly while the tasks that are running end sooner. The
+tables above are with it. The same load with the creates' turns and without, three times each, in turn,
+with nothing else at work on the machine; the medians:
+
+| | 1 replica | 2 replicas | 3 replicas |
+|---|---|---|---|
+| one tenant: tasks made a second, without and with | 927 and 621 | 742 and 565 | 551 and 566 |
+| one tenant: tasks run to their end a second | 405 and 453 | 380 and 462 | 403 and 442 |
+| one tenant: most queries waiting for a connection, of a replica | 36 and 16 | 22 and 12 | 16 and 7 |
+| 8 tenants: tasks made a second | 1,547 and 1,341 | 1,294 and 1,298 | 1,128 and 1,253 |
+| 8 tenants: tasks run to their end a second | 466 and 460 | 441 and 408 | 419 and 448 |
+
+### What the replicas keep while they die
+
+`node bench/service-chaos.ts` runs the same replicas, as processes with stand-in runs on one Postgres, under
+a steady load while things are done to them, and then checks what must still be true. It needs
+`JIG_TEST_POSTGRES_URL` with a superuser's login: the replicas log in as a role it makes for the run and
+drops after, which is how their connections are told from every other session's on the server (the
+service's connections all carry the same `application_name`, and a session's `search_path` can't be read
+from another). Three replicas with `leaseSeconds` 3, `concurrency` 24 and 8 tenants that may each run 5 at
+once get 36 creates a second for some 45 seconds, a quarter of them the first tenant's, so tasks queue.
+Each create has an `Idempotency-Key` and is made again with it through the next replica after a 5xx, a
+dropped connection or two seconds without an answer; two keys in nine are sent again on purpose, with the
+same body and with another. One task in three is followed through another replica than the one it was
+posted to, and a stream that is cut, or silent for three seconds, is asked for again from the next replica
+with `Last-Event-ID`. One task in three is cancelled, half of those at once and half of them half a run
+later. Meanwhile, in turn, some five seconds apart: one replica is killed (SIGKILL) and another started;
+one is frozen for two leases (SIGSTOP, then SIGCONT), in the middle of a create, holding a tenant's lock on
+its new tasks, if it can be caught there within 12 seconds (it could while a create was a transaction
+made a statement at a time; sent together, as it is now, none of 8 runs caught one); every connection the replicas hold to the
+database is closed (`pg_terminate_backend`), once and then five times 150 ms apart; and one is sent SIGTERM
+while it runs tasks, and another started in its place.
+
+What it checks, and exits with 1 and each failure's task and times otherwise:
+
+- Every task a create was answered with is in the store, and an `Idempotency-Key` made one task, whatever
+  was tried again; a key sent again got its task's id with 200, or 422 with another body.
+- Every task ended, and nothing is left queued or running. One ended `succeeded`, `cancelled` only if a
+  cancel was asked for, or `error` with the scheduler's own text: that its replica stopped renewing its
+  lease, only for tasks of the replica that was killed or frozen, or whose claim or outcome met a cut of the
+  connections; that the service stopped while it ran, only for those of the replica sent SIGTERM, after
+  it was sent; or with the store's own error, only for a run whose writes failed through a cut for half a
+  lease.
+- No task was started twice, by one replica or two, and the replica that ran it is the one the store says
+  held it. A replica that lost its lease on a task stored nothing after another had ended it: no outcome,
+  and no event, by each replica's own record of when it asked its store to keep them.
+- A task's events have each seq once and none missing; a task that succeeded has all 20. A followed stream
+  gave, over all its reconnects, each stored event once and in order, then `done` with the task's status.
+- The usage ledger has one row for each ended task, with its status and what its run spent, and each
+  tenant's `GET /v1/usage` and `GET /v1/limits`, read through two replicas, come to what a count of its
+  tasks does.
+- A cancel answered 200 was of a task that never ran; a run whose cancel was answered 202 didn't go on to
+  succeed more than a round of renewals and a second later.
+- The caps, by the runners' own clocks: what is promised is a count in the store, so a run counts from its
+  runner's start to its end, or to when the store ended its task if that came first (a killed replica's
+  runs, and a frozen one's, whose slots are others' from then on), and never more than 24 of those were open
+  at once, nor more than 5 of a tenant's. A frozen replica's runs do go on beside the tasks that took their
+  slots, until it wakes and stops them: counted to their own ends, up to 39 ran at once and 10 of a
+  tenant's, and each was stopped within 10 ms of the replica waking (the check allows a lease).
+- No replica exited but as it was told to (the killed one by its signal, the others with 0), and none wrote
+  anything but its log's lines. Each one's `jig_service_store_errors_total` and
+  `jig_service_lease_errors_total` are printed: up to 9 writes of a replica's tried again around the cuts,
+  one or two given up on (a run's events aren't tried again while it is being stopped), and a round of
+  renewals that failed (in the one run whose logs were read for it, a round whose connection was cut).
+
+What it found, in 3 runs of 3 before the changes below and none of 14 after (11 as above, 3 with
+`leaseSeconds` 2):
+
+- The frozen replica, awake again, went on with runs whose tasks the others had ended, until its next round
+  of renewals found it held them no longer, and their events of those few milliseconds were stored: 2 to 16
+  events a run (six runs), on tasks that had ended, and in some of the runs streams had said `done` without
+  them. The store now keeps no event or approval for a task that has ended, a replica whose run's event
+  is refused stops the run there, and the end of a task whose lease ran out waits for a write of its events that is
+  under way, as that write waits for it (Scheduling, above).
+- When the replica froze in the middle of a create, that tenant's creates through the other replicas, and
+  its clients' retries of them, waited for the tenant's lock on a connection each, and soon held all ten
+  of a replica's pool: its round of renewals waited for a connection too, and its own tasks, of every
+  tenant, were ended as a gone replica's (8 of them, in the one run of the three that caught the replica
+  there). Now creates wait their turn in the replica and leave it two connections (Several replicas,
+  above); and since a create is sent to the database together, a frozen replica holds no tenant's lock
+  at all. Either change alone was enough for the script: 6 runs without the turns and 2 with them, both
+  with creates sent together, held every check.
+
+Nothing else failed: no cut of the connections lost a task or ended one, and neither a kill nor a SIGTERM
+left anything behind.
 
 ### Database size and upgrades
 

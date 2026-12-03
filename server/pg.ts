@@ -611,6 +611,14 @@ export class Pool implements Client {
     return { open: this.open, idle: this.idle.length, waiting: this.waiting.length };
   }
 
+  /** The most connections it opens, and how long a query waits for one when all are in use, in milliseconds (0: as long as it takes). */
+  get max(): number {
+    return this.options.max;
+  }
+  get acquireTimeoutMs(): number {
+    return this.options.acquireTimeoutMs;
+  }
+
   async query(text: string, params: unknown[] = []): Promise<Result> {
     const connection = await this.take();
     try {

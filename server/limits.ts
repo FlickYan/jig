@@ -1,10 +1,11 @@
 // Admission for the model gateway: requests a minute (a token bucket) and requests in flight, for each
 // tenant and for all of them together. A request over a limit waits in a queue that serves the tenants
-// in turn, so one tenant flooding the gateway delays another's request by one slot at most (or, when
-// there was room and the state had been asked for several of the flooder's slots at once, by those already
-// asked for when the other's request came: MOST_ASKED at most), and after the longest wait it is turned
-// away with a time to try again. The counts are the State's (state.ts), in this process or in Redis,
-// shared by several gateways; the queue is each gateway's own.
+// in turn, so one tenant flooding the gateway delays another's request by one slot at most (the state is
+// asked for several of the flooder's slots at once while there is room, MOST_ASKED at most, and those
+// that another tenant's requests, come meanwhile, would have had in their turns are kept back for them:
+// see claims), and after the longest wait it is turned away with a time to try again. The counts are the
+// State's (state.ts), in this process or in Redis, shared by several gateways; the queue is each
+// gateway's own.
 
 import { randomUUID } from "node:crypto";
 import type { State } from "./state.ts";
@@ -43,6 +44,15 @@ const POLL_MS = 250;
 
 /** The most of one tenant's waiting requests the state is asked about at once. */
 const MOST_ASKED = 16;
+
+/** A slot `id` that a round let tenant `from`, kept back for a request of `tenant` that came meanwhile; with each tenant's turn. */
+interface Claim {
+  index: number;
+  tenant: string;
+  from: string;
+  fromIndex: number;
+  id: string;
+}
 
 interface Waiter {
   tenant: string;
@@ -175,26 +185,38 @@ export class Limiter {
    * as the last (MOST_ASKED at most) once a round has let through all it asked for: a burst there is room
    * for is through in a few rounds. At the first that must wait it is one again, so a tenant at its limit
    * costs a question a round.
+   *
+   * A round of several of a tenant's requests must not take the room that another tenant's requests, come
+   * while it was with the state, would have had, had all been asked for one at a time. `claims` says which
+   * of a round's slots are kept back for them; the next round asks for those requests, and each slot kept
+   * back is then given up for a request that found no room, kept back a round longer while its claimant
+   * has more waiting than a round asks for, or its own tenant's after all.
    */
   private async serve(): Promise<number> {
     let soonest = Infinity;
     let depth = 1;
+    /** The slots kept back so far, each for a request of its claimant's that this round asks for. */
+    let carried: Claim[] = [];
     for (let served = true; served; ) {
       served = false;
       soonest = Infinity;
+      // A tenant's first requests are not asked for while as many of its slots are kept back: one of those
+      // is theirs, or the tenant waits its turn again.
+      const kept = new Map<string, number>();
+      for (const { from } of carried) kept.set(from, (kept.get(from) ?? 0) + 1);
       const asked: { index: number; tenant: string; id: string }[] = [];
       for (let rank = 0; rank < depth; rank++) {
         for (let i = 0; i < this.order.length; i++) {
           const index = (this.next + i) % this.order.length;
           const tenant = this.order[index];
-          const waiter = this.queues.get(tenant)?.[rank];
+          const waiter = this.queues.get(tenant)?.[rank + (kept.get(tenant) ?? 0)];
           if (waiter) asked.push({ index, tenant, id: waiter.id });
         }
       }
       const answers = await Promise.all(asked.map(({ tenant, id }) => this.state.admit(tenant, id, this.limits(tenant)).catch((err: Error) => err)));
       let room = true;
-      for (const [n, { index, tenant, id }] of asked.entries()) {
-        const answer = answers[n];
+      /** What the state answered for request `id` of `tenant`, whose turn is `index`. */
+      const answered = (index: number, tenant: string, id: string, answer: number | Error) => {
         const queue = this.queues.get(tenant) ?? [];
         // Not there any more if it left while the state answered.
         const waiter = queue.find((waiting) => waiting.id === id);
@@ -202,13 +224,13 @@ export class Limiter {
           room = false;
           if (waiter && this.remove(waiter)) waiter.done({ retryAfter: 1, error: answer });
           served = true;
-          continue;
+          return;
         }
         if (answer > 0) {
           room = false;
           this.waits.set(tenant, answer);
           soonest = Math.min(soonest, answer);
-          continue;
+          return;
         }
         served = true;
         // The slot is the tenant's, and goes to its first request waiting: the one asked for, but when
@@ -218,15 +240,93 @@ export class Limiter {
         const first = queue[0];
         if (!first) {
           void this.state.release(tenant, id).catch(() => {});
-          continue;
+          return;
         }
         if (waiter && waiter !== first) waiter.id = first.id;
         first.id = id;
         this.remove(first);
         this.next = index + 1;
         this.grant(first);
+      };
+      // What becomes of the slots kept back, by what their claimants' requests of this round were answered.
+      // One that found no room for all: a slot is given up, below, for each of the claimant's requests
+      // still waiting, asked for by this round or not. All let through, and more of the claimant's waiting
+      // than a round asks for: the slots stay kept back, as the room may yet end before those. Otherwise
+      // (a rate or an error held the claimant, or none of its requests is left) they are their own
+      // tenant's after all.
+      const short: Claim[] = [];
+      const still: Claim[] = [];
+      const after: Claim[] = [];
+      /** How many of each tenant's waiting requests a slot is already kept back or given up for. */
+      const owed = new Map<string, number>();
+      if (carried.length) {
+        const told = new Map<string, { asked: number; through: number; refused: boolean; waiting: number }>();
+        for (const [n, { tenant }] of asked.entries()) {
+          if (!told.has(tenant)) told.set(tenant, { asked: 0, through: 0, refused: false, waiting: this.queues.get(tenant)!.length - (kept.get(tenant) ?? 0) });
+          const of = told.get(tenant)!;
+          of.asked++;
+          if (answers[n] === Infinity) of.refused = true;
+          if (answers[n] !== 0) continue;
+          of.through++;
+          of.waiting--;
+        }
+        for (const claim of carried) {
+          const of = told.get(claim.tenant);
+          if (!of || of.waiting <= 0 || !(of.refused || of.through === of.asked)) {
+            after.push(claim);
+            continue;
+          }
+          of.waiting--;
+          owed.set(claim.tenant, (owed.get(claim.tenant) ?? 0) + 1);
+          (of.refused ? short : still).push(claim);
+        }
       }
+      // Before any slot is handed on: claims counts the requests still in their queues.
+      const fresh = this.claims(asked, answers, kept, owed);
+      for (const claim of after) answered(claim.fromIndex, claim.from, claim.id, 0);
+      const back = new Set(fresh.map((claim) => claim.id));
+      for (const [n, { index, tenant, id }] of asked.entries()) if (!back.has(id)) answered(index, tenant, id, answers[n]);
+      // A slot kept back is nobody's until it is handed on or given up, and the request that was asked for
+      // under its id (not always one of its tenant's first, which wait for it) must not ask under it
+      // again: the state would answer that the slot is taken, as it is, and two requests would go on one.
+      for (const { from, id } of fresh) {
+        const holder = this.queues.get(from)?.find((waiting) => waiting.id === id);
+        if (holder) holder.id = randomUUID();
+      }
+      // A slot given up goes back to the state with a request it is for asked for behind it, the two sent
+      // together: the slot is that request's unless another gateway's comes between, or its tenant's own
+      // limit holds it. The tenant that gave the slot up asks again with the next round, after the
+      // other's turn, and has it back if it was no use.
+      if (short.length) {
+        // The claimant's first requests waiting, but those that a slot of its own is kept back for.
+        const taken = new Map<string, number>();
+        for (const { from } of [...still, ...fresh]) taken.set(from, (taken.get(from) ?? 0) + 1);
+        const again = await Promise.all(
+          short.map(async (claim) => {
+            const n = taken.get(claim.tenant) ?? 0;
+            taken.set(claim.tenant, n + 1);
+            const id = this.queues.get(claim.tenant)?.[n]?.id;
+            if (id === undefined) return undefined;
+            void this.state.release(claim.from, claim.id).catch(() => {});
+            return { id, answer: await this.state.admit(claim.tenant, id, this.limits(claim.tenant)).catch((err: Error) => err) };
+          }),
+        );
+        for (const [n, claim] of short.entries()) {
+          const asked = again[n];
+          if (asked) answered(claim.index, claim.tenant, asked.id, asked.answer);
+          else answered(claim.fromIndex, claim.from, claim.id, 0); // it left while the state answered
+        }
+        room = false;
+      }
+      carried = [...still, ...fresh];
       depth = room ? Math.min(depth * 2, MOST_ASKED) : 1;
+      // Each slot kept back needs its request asked for by the next round, whatever else had to wait.
+      const claimed = new Map<string, number>();
+      for (const { tenant } of carried) {
+        claimed.set(tenant, (claimed.get(tenant) ?? 0) + 1);
+        depth = Math.max(depth, claimed.get(tenant)!);
+        served = true;
+      }
     }
     // Tenants with nothing waiting leave the turns, so they don't pile up; but for the one served last, which
     // marks whose turn is next: a tenant that comes along goes before it has another.
@@ -240,6 +340,59 @@ export class Limiter {
       this.waits.delete(tenant);
     }
     return soonest;
+  }
+
+  /**
+   * The slots of a round to keep back for requests that came while it was with the state. One question at
+   * a time, such a request would have been asked for after one more of another tenant's, and the next
+   * after one more again; a round of several of a tenant's requests may have taken the last of the room
+   * for all tenants before them. So the round's slots are shared out again as the turns would have: a
+   * tenant with requests waiting that the round did not ask for, and none that it refused, claims the last
+   * slot let to the tenant that has the most of the round, while that leaves that tenant with no fewer
+   * than itself, a slot for each such request and the claimants in turn. `kept` are each tenant's requests
+   * whose slots are kept back already, and `owed` those that such a slot is still for: no newcomers.
+   *
+   * Without a limit on the requests of all tenants in flight no tenant takes another's room, and nothing
+   * is kept back; a rate's tokens can't be given back, so of the rate for all a round's requests keep
+   * what they took.
+   */
+  private claims(asked: { index: number; tenant: string; id: string }[], answers: (number | Error)[], kept: Map<string, number>, owed: Map<string, number>): Claim[] {
+    if (this.options.global.concurrent === undefined || this.order.length < 2) return [];
+    const through = new Map<string, { index: number; ids: string[] }>();
+    const refused = new Set<string>();
+    for (const [n, { index, tenant, id }] of asked.entries()) {
+      if (answers[n] !== 0) refused.add(tenant);
+      else if (through.has(tenant)) through.get(tenant)!.ids.push(id);
+      else through.set(tenant, { index, ids: [id] });
+    }
+    /** What each tenant has of the round: the slots it was let and not claimed of it, and those it claimed. */
+    const has = new Map<string, number>();
+    for (const [tenant, { ids }] of through) has.set(tenant, ids.length);
+    const claimants: { index: number; tenant: string; waiting: number }[] = [];
+    for (let i = 0; i < this.order.length; i++) {
+      const index = (this.next + i) % this.order.length;
+      const tenant = this.order[index];
+      // Those left waiting once its slots of this round are handed out: they came after the round was asked.
+      const waiting = (this.queues.get(tenant)?.length ?? 0) - (kept.get(tenant) ?? 0) - (has.get(tenant) ?? 0) - (owed.get(tenant) ?? 0);
+      if (waiting > 0 && !refused.has(tenant)) claimants.push({ index, tenant, waiting });
+    }
+    const claims: Claim[] = [];
+    for (let claimed = claimants.length > 0; claimed; ) {
+      claimed = false;
+      for (const claimant of claimants) {
+        if (!claimant.waiting) continue;
+        const own = has.get(claimant.tenant) ?? 0;
+        let most: [string, { index: number; ids: string[] }] | undefined;
+        for (const entry of through) if (entry[0] !== claimant.tenant && entry[1].ids.length && has.get(entry[0])! > (most ? has.get(most[0])! : own + 1)) most = entry;
+        if (!most) continue;
+        has.set(most[0], has.get(most[0])! - 1);
+        has.set(claimant.tenant, own + 1);
+        claimant.waiting--;
+        claims.push({ index: claimant.index, tenant: claimant.tenant, from: most[0], fromIndex: most[1].index, id: most[1].ids.pop()! });
+        claimed = true;
+      }
+    }
+    return claims;
   }
 
   private grant(waiter: Waiter): void {
