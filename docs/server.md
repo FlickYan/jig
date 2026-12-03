@@ -1432,7 +1432,8 @@ tenant, 8 at most), and the next round asks for those requests: each that finds 
 has a slot given up for it (the give-back and the request sent together, so only another gateway's
 request, or the tenant's own limit, can come between; the first tenant asks again after the other's
 turn); while they are all let through and the other tenant has more waiting than a round asks for, the
-slots stay kept back for those; and otherwise they go on to the first tenant's requests, a round trip
+slots stay kept back for those, for four rounds at most (a slot kept back is no request's, so nothing
+renews its lease); and otherwise they go on to the first tenant's requests, a round trip
 later than they would have.
 
 Against the queue as it was when it asked for one slot at a time, with a
@@ -1486,21 +1487,22 @@ manual says must hold, and ends with status 1 otherwise:
   `open`, each replica's own caps beside those of Redis while it can't be reached; and after a Redis
   that came back empty, the calls that were in flight then, which it no longer knows of, beside a cap's
   worth of new ones, until they end (twice the caps at most, for as long as a reply lasts).
-- The killed gateway's slots are free within `leaseMs` of its death, a slot that a stall left taken
+- The killed gateway's slots are free about `leaseMs` after its death, a slot that a stall left taken
   within `leaseMs` of its end, and when the calls are over no slot is taken in Redis, no gateway has a
   call in flight or waiting, bursts of twice the caps reach exactly the caps, and no gateway has ended
   but the one that was killed.
 
-Twenty-four runs with `closed` and twelve with `open` (`ON_STATE_ERROR=open`), on the 4 cores above: all
-of it held, and no call was given up after jig's tries (993 to 1,185 calls a run). The gateway's death
-broke off 8 to 16 replies and left 6 to 15 requests without a gateway for the 105 to 170 ms until the
-new one listened; the 8 to 16 slots it held (of the 24) were free 5.88 to 5.98 seconds after it died,
-the leases running from each call's admission, and until then the other gateway had the rest of the
+Thirty runs with `closed` and fifteen with `open` (`ON_STATE_ERROR=open`), on the 4 cores above, the last
+nine with nothing else at work there: all of it held, and no call was given up after jig's tries (947 to
+1,185 calls a run). The gateway's death broke off 8 to 16 replies and left 2 to 15 requests without a
+gateway for the 105 to 255 ms until the new one listened; the 8 to 16 slots it held (of the 24) were free
+5.88 to 6.05 seconds after it died (a lease runs from its call's admission, and one that ran out is
+swept when Redis is next asked for a slot), and until then the other gateway had the rest of the
 room, the provider holding 24 calls and 9 of a tenant at most. Through the stall each gateway's
-commands failed after 2 seconds; with `closed` 27 to 51 requests were answered 503 and went through on
-a later try, the caps held, and each gateway gave back 10 to 22 slots late, none left to expire. Redis
-ran what it had been sent once it went on: in the eighteen runs that looked for it, none of the replies
-that ended meanwhile (91 to 96 a run with `closed`, 121 to 128 with `open`) was missing from its
+commands failed after 2 seconds; with `closed` 27 to 55 requests were answered 503 and went through on
+a later try, the caps held, and each gateway gave back 10 to 24 slots late, none left to expire. Redis
+ran what it had been sent once it went on: in the twenty-seven runs that looked for it, none of the replies
+that ended meanwhile (91 to 98 a run with `closed`, 121 to 128 with `open`) was missing from its
 counts, so "goes uncounted" above is what an outage can cost, and a stall that ends costs less. With
 `open` the provider held up to 32 calls at once through the stall (all the clients there were) and 13
 of a tenant. After Redis's restart, which took 12 to 25 ms, the provider held up to 32 calls and 13 of a
