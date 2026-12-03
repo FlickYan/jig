@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { TLSSocket } from "node:tls";
 import { pathToFileURL } from "node:url";
-import { Connection, parseUrl, Pool, redactUrl, Scram } from "../server/pg.ts";
+import { BusyError, Connection, parseUrl, PgError, Pool, redactUrl, Scram } from "../server/pg.ts";
 import { IDEMPOTENCY_MS, openStore, type Store, type Task } from "../server/store.ts";
 import { dropPostgresDatabases, NO_POSTGRES, POSTGRES_URL, postgresDatabase } from "./postgres.ts";
 
@@ -228,7 +228,7 @@ describe("the Postgres client", () => {
       const waited = Date.now() - began;
       assert.ok(waited >= ms - 20 && waited < 1500, `waited ${waited} ms`);
       // Not a PgError, which the scheduler would take for one not worth trying again.
-      assert.equal(err?.constructor, Error);
+      assert.ok(err instanceof BusyError && !(err instanceof PgError), "a wait that ran out, which the API answers 503");
       assert.equal(err?.message, `no database connection was free within ${ms} ms (pool max 1)`);
       assert.deepEqual(db.stats(), { open: 1, idle: 0, waiting: 0 });
       // The first gives up once its connection hasn't logged in within connectTimeoutMs.
