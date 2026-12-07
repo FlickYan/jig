@@ -48,6 +48,8 @@ ${MODES.map((mode) => `                            ${mode.padEnd(6)} ${MODE_HELP
       --sessions          list this project's saved sessions
       --compact-at <n>    summarize the conversation once it reaches n tokens, or 80% of the model's context
                           window if that is less (default: 200000; 0: never)
+      --mask-observations before full LLM summarization, try zero-LLM masking of bulky older tool outputs
+                          (keeps recent turns verbatim, strips invalidated thinking blocks)
   -C, --cwd <dir>         project directory (default: the current directory)
       --add-dir <dir>     let the file tools work in this directory too, and the sandbox write there
                           (repeatable; --add-dir / inside a container makes the whole system the project)
@@ -69,6 +71,8 @@ ${MODES.map((mode) => `                            ${mode.padEnd(6)} ${MODE_HELP
       --no-wrap-up        at --max-steps, stop without one more call (no tools) asking the model what it
                           changed, what it verified and what is left
       --escalate <model>  once a test command the model runs fails, this model takes the steps left
+      --fallback-model <model>
+                          when the primary model returns a safety refusal, retry that step on this model
       --no-subagents      leave out the subagent tool
       --tools <names>     give the model only some of jig's tools, comma-separated, e.g. --tools bash
                           (from ${TOOL_NAMES.join(", ")}; default: all)

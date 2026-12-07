@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { runAgent, type AgentOptions } from "../src/agent.ts";
-import { compact } from "../src/compact.ts";
+import { compact, maskObservations } from "../src/compact.ts";
 import { Conversation } from "../src/conversation.ts";
 import { loadMemories } from "../src/memory.ts";
 import { type CallModel, type ModelTurn, tooLong } from "../src/model.ts";
@@ -748,5 +748,67 @@ describe("--overview", () => {
     // A part with nothing to show isn't left out: a task that names no file, or a later message, without the list.
     assert.deepEqual(await look("Look around.", true, ["files"]), { text: listed, shown: 0, left: [] });
     assert.equal(await look("Look around.", false, ["list", "files"]), undefined);
+  });
+});
+
+describe("two-stage compaction (observation masking + verification checklist)", () => {
+  it("masks bulky older tool outputs with zero LLM calls and strips invalidated thinking blocks", () => {
+    const big = `HEADER_LINE\n${"z".repeat(4000)}\nTAIL_LINE`;
+    const recent = `RECENT_START\n${"y".repeat(3000)}\nRECENT_END`;
+    const conversation = new Conversation(undefined, [
+      { role: "user", content: "investigate the build" },
+      { role: "assistant", content: [toolUse("t1", "bash", { command: "cat old.log" })] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: big }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "old thoughts", signature: "sig1" } as Block, toolUse("t2", "bash", { command: "cat new.log" })] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: recent }] },
+      { role: "assistant", content: [text("Still checking.")] },
+      { role: "user", content: "keep going" },
+    ]);
+    const before = conversation.tokens;
+    const masked = maskObservations(conversation, { keepRecent: 4, minChars: 1200, keepEnds: 100 });
+    assert.ok(masked && masked.masked === 1 && masked.after < before * 0.7, JSON.stringify(masked));
+    const oldResult = (conversation.messages[2].content as Array<{ content: string }>)[0].content;
+    assert.match(oldResult, /^HEADER_LINE[\s\S]*earlier tool output masked[\s\S]*TAIL_LINE$/);
+    const assistantAfter = conversation.messages[3].content as Array<{ type: string }>;
+    assert.ok(assistantAfter.every((b) => b.type !== "thinking"), "thinking block after masked output is stripped");
+    assert.ok(assistantAfter.some((b) => b.type === "tool_use"), "tool_use block is preserved");
+    const recentResult = (conversation.messages[4].content as Array<{ content: string }>)[0].content;
+    assert.equal(recentResult, recent, "trailing recent messages stay verbatim");
+  });
+
+  it("avoids LLM summarization when stage-1 observation masking brings tokens under budget, and falls back with a verification checklist otherwise", async () => {
+    const big = `START\n${"a".repeat(8000)}\nEND`;
+    const conversation = new Conversation(undefined, [
+      { role: "user", content: "fix it" },
+      { role: "assistant", content: [toolUse("t1", "bash", { command: "cat huge.log" })] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: big }] },
+      { role: "assistant", content: [toolUse("t2", "bash", { command: "echo step2" })] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "step2" }] },
+      { role: "assistant", content: [text("Ready.")] },
+      { role: "user", content: "finish up" },
+    ]);
+    conversation.tokens = 5000;
+    const summaries: MessageParam[][] = [];
+    const events: string[] = [];
+    const result = await runAgent(conversation, {
+      ...options(fakeModel([reply([text("All done.")])], summaries), 2000),
+      maskObservations: true,
+      count: (e) => events.push(e),
+    });
+    assert.equal(result.stop, "end_turn");
+    assert.equal(summaries.length, 0, "no LLM summary call when masking freed enough tokens");
+    assert.deepEqual(events, ["compaction.masked"]);
+
+    // When masking alone cannot shrink enough (tiny compactAt), falls back to stage-2 LLM summary with verification checklist
+    const conv2 = new Conversation(undefined, [
+      { role: "user", content: "fix parser" },
+      { role: "assistant", content: [text("Edited parser.ts")] },
+      { role: "user", content: "continue" },
+    ]);
+    conv2.tokens = 5000;
+    const summaries2: MessageParam[][] = [];
+    await runAgent(conv2, { ...options(fakeModel([reply([text("Verified.")])], summaries2), 200), maskObservations: true });
+    assert.equal(summaries2.length, 1);
+    assert.match(String(summaries2[0].at(-1)?.content), /Open verification checklist/);
   });
 });

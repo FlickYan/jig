@@ -5,7 +5,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { lstatSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
-import { compact, type CompactOptions } from "./compact.ts";
+import { compact, type CompactOptions, maskObservations } from "./compact.ts";
 import type { Conversation } from "./conversation.ts";
 import { type CallModel, tooLong } from "./model.ts";
 import { workLog } from "./review.ts";
@@ -91,6 +91,10 @@ export interface AgentOptions {
   review?: string;
   /** A stronger model that takes over the steps left once a test command the model ran fails (--escalate). */
   escalate?: { model: string; callModel: CallModel };
+  /** A fallback model retried on the same step when the primary model returns a refusal (--fallback-model). */
+  fallback?: { model: string; callModel: CallModel };
+  /** Stage-1 zero-LLM observation masking before full LLM summarization (--mask-observations). */
+  maskObservations?: boolean;
   /** A second model that checks the work against the task the first time the model stops (--reviewer). */
   reviewer?: Reviewer;
   /**
@@ -185,6 +189,8 @@ export interface RunResult {
   escalated?: { model: string; step: number; usage: Usage };
   /** The review: by which model, after which step, its verdict, and its tokens. */
   reviewed?: { model: string; step: number; verdict: ReviewVerdict; usage: Usage };
+  /** Refusal recovery calls routed to --fallback-model, if any. */
+  fallback?: { model: string; calls: number; usage: Usage };
 }
 
 /**
@@ -199,7 +205,16 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
   const usage: Usage = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
   let escalated: RunResult["escalated"];
   let review: RunResult["reviewed"];
-  const result = (stop: RunResult["stop"], steps: number, text = ""): RunResult => ({ stop, text, steps, usage, ...(escalated && { escalated }), ...(review && { reviewed: review }) });
+  let fallbackUsed: RunResult["fallback"];
+  const result = (stop: RunResult["stop"], steps: number, text = ""): RunResult => ({
+    stop,
+    text,
+    steps,
+    usage,
+    ...(escalated && { escalated }),
+    ...(review && { reviewed: review }),
+    ...(fallbackUsed && { fallback: fallbackUsed }),
+  });
   // Whether the work was checked (by --check's request or a reviewer): it is, at most once a run. And how
   // often the Stop hooks have sent the model back: MAX_STOP_BLOCKS times at most.
   let reviewed = false;
@@ -231,6 +246,16 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
    * follow the summary word for word.
    */
   const compactNow = async (rejected: boolean): Promise<boolean> => {
+    // Stage 1: zero-LLM observation masking of older bulky tool outputs before spending a full summary call.
+    if (opts.maskObservations && !rejected) {
+      const masked = maskObservations(conversation);
+      if (masked && masked.after <= Math.floor(opts.compactAt * 0.85)) {
+        opts.count?.("compaction.masked");
+        opts.ui.notice(`Masked ${masked.masked} earlier tool output${masked.masked === 1 ? "" : "s"} (${formatTokens(masked.before)} → ${formatTokens(masked.after)} tokens, 0 LLM calls).`);
+        unfinished = "";
+        return true;
+      }
+    }
     const work = [...compactedWork, ...sinceTask()];
     const starting = conversation.messages.at(-1) === taskMessage;
     const restate = starting ? undefined : { text: task, log: workLog(work) };
@@ -290,11 +315,26 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
     if (escalated) addUsage(escalated.usage, reply.usage);
     opts.ui.step?.(step, { text: reply.stop_reason === "refusal" ? "" : replyText(reply), usage: reply.usage, ...(escalated && { model: escalated.model }), ...(typeof reply.model === "string" && { served: reply.model }) });
 
-    // A safety classifier declined, even after the fallback model. Whatever was streamed before the
-    // decline is not a real answer, so it stays out of the history.
+    // A safety classifier declined. Keep the declined attempt out of history; when --fallback-model is set,
+    // retry this exact step on the fallback model before ending the run with exit code 4.
     if (reply.stop_reason === "refusal") {
       opts.count?.("reply.refused");
-      return result("refusal", step);
+      if (!opts.fallback) return result("refusal", step);
+      opts.count?.("reply.fallback");
+      opts.ui.notice(`The model declined; retrying step ${step} on fallback model ${opts.fallback.model}.`);
+      try {
+        began = Date.now();
+        ({ message: reply, malformed, offered } = await opts.fallback.callModel(conversation.messages, signal));
+      } catch (err) {
+        if (signal?.aborted) return result("interrupted", step - 1);
+        throw err;
+      }
+      addUsage(usage, reply.usage);
+      fallbackUsed ??= { model: opts.fallback.model, calls: 0, usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 } };
+      fallbackUsed.calls++;
+      addUsage(fallbackUsed.usage, reply.usage);
+      opts.ui.step?.(step, { text: reply.stop_reason === "refusal" ? "" : replyText(reply), usage: reply.usage, model: opts.fallback.model, ...(typeof reply.model === "string" && { served: reply.model }) });
+      if (reply.stop_reason === "refusal") return result("refusal", step);
     }
 
     const calls = reply.content.filter((block): block is ToolUse => block.type === "tool_use");

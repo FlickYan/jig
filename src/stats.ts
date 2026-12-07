@@ -3,9 +3,9 @@ import { addUsage, type RunResult, type Usage } from "./agent.ts";
 import type { CallModel } from "./model.ts";
 import { writeAnew } from "./tools/util.ts";
 
-/** Calls made by another model than the session's: the one that took over (--escalate), or the reviewer. */
+/** Calls made by another model than the session's: --escalate, --reviewer, or --fallback-model. */
 export interface Share {
-  kind: "escalated" | "reviewed";
+  kind: "escalated" | "reviewed" | "fallback";
   model: string;
 }
 
@@ -27,16 +27,19 @@ export type Mechanism =
   | "retry.brokeOff"
   | "retry.quiet"
   | "retry.malformed"
-  // The loop (agent.ts): a summary replaced the conversation; past --compact-at one failed, so the task went
-  // on as it was; the API said the conversation was too long, so it was compacted and the call made again.
+  // The loop (agent.ts): a summary replaced the conversation; stage-1 observation masking avoided a summary
+  // LLM call; past --compact-at one failed, so the task went on as it was; the API said the conversation was
+  // too long, so it was compacted and the call made again.
   | "compaction"
+  | "compaction.masked"
   | "compaction.failed"
   | "compaction.tooLong"
   // A reply with no text or tool call, one cut off at the output limit (the model was asked to go on, or to
-  // continue), and one a safety classifier declined.
+  // continue), one a safety classifier declined, and one retried on --fallback-model after a refusal.
   | "reply.empty"
   | "reply.continued"
   | "reply.refused"
+  | "reply.fallback"
   // Tool calls that didn't run as asked: a repeat of an earlier call in the reply, a tool the request didn't
   // offer, a call cut off at the output limit, invalid input, and one the permission check refused (plan
   // mode, a deny rule, a subagent's call that would need asking, the user's no), which includes those the
@@ -121,6 +124,8 @@ export class Stats {
     escalated?: ShareTotals;
     /** With --reviewer: the reviewer's calls and tokens, which the totals include. */
     reviewed?: ShareTotals;
+    /** With --fallback-model: calls retried on refusal, which the totals include. */
+    fallback?: ShareTotals;
     toolCalls: Record<string, number>;
     /** How often each mechanism fired, by name, subagents' and the reviewer's included; those that didn't are left out. */
     events: Partial<Record<Mechanism, number>>;

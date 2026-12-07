@@ -17,8 +17,10 @@ type ContentBlock = Anthropic.Beta.BetaContentBlock;
 /** What --effort takes: how much the model thinks. Not every model takes all of them (DeepSeek: low, high, max). */
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
+/** Which role a call plays: auxiliary roles (subagent, review, compact) default to low thinking effort on Claude. */
+export type EffortRole = "main" | "subagent" | "review" | "compact";
 
-/** What Claude is asked for when --effort is left out. Other models then think as much as they do by default. */
+/** What Claude is asked for when --effort is left out on the main loop. Other models use their own default. */
 const CLAUDE_EFFORT: Effort = "medium";
 
 /** The API formats jig speaks: Anthropic's Messages API, and OpenAI-compatible chat completions. */
@@ -34,11 +36,14 @@ export function defaultApi(model: string): Api {
 }
 
 /**
- * The effort a request asks for: --effort's or, left out, CLAUDE_EFFORT for a model the Messages API
- * reaches as Claude (any but DeepSeek's), and none for the others.
+ * The effort a request asks for: explicit --effort always wins; when omitted on Claude (Messages API, non-DeepSeek),
+ * uses CLAUDE_EFFORT ("medium") for the main loop and "low" for auxiliary calls (subagent, review, compact) to
+ * avoid excessive thinking latency and token spend.
  */
-export function effortFor(model: string, api: Api, effort?: Effort): Effort | undefined {
-  return effort ?? (api === "anthropic" && !model.startsWith("deepseek") ? CLAUDE_EFFORT : undefined);
+export function effortFor(model: string, api: Api, effort?: Effort, role: EffortRole = "main"): Effort | undefined {
+  if (effort) return effort;
+  if (api !== "anthropic" || model.startsWith("deepseek")) return undefined;
+  return role === "main" ? CLAUDE_EFFORT : "low";
 }
 
 /** What one model call returns. */
@@ -254,7 +259,9 @@ function messagesApi(options: ModelOptions, settings: ClientSettings): Turn {
   return (messages, watchdog, summarize) => {
     const sent = deepseek ? withoutIsError(messages) : messages;
     // Tools stay declared (the history refers to them, and they and the system prompt stay cached); "none" stops calls.
-    const params: BetaMessageStreamParams = { ...request, messages: sent, ...(summarize && { tool_choice: { type: "none" } }) };
+    // Compaction summaries on Claude default to low effort unless the caller explicitly pinned --effort.
+    const summaryEffort = summarize && !deepseek && !options.effort ? { output_config: { effort: "low" as const } } : {};
+    const params: BetaMessageStreamParams = { ...request, ...summaryEffort, messages: sent, ...(summarize && { tool_choice: { type: "none" } }) };
     return streamTurn(client, params, watchdog, summarize || options.quiet);
   };
 }

@@ -180,4 +180,39 @@ import jig_agent
     const output = execFileSync("bash", ["-c", command.replaceAll("/logs/agent/", `${logs}/`)], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     assert.deepEqual(output.trim().split("\n"), [`node: ${join(bin, "node")} /installed-agent/jig/src/cli.ts`, "PATH: /usr/bin:/bin"]);
   });
+
+  it("supports Terminal-Bench Science lookup detection on Terminus-2 ATIF trajectories and Claude 4.6 pricing", async () => {
+    const dir = await tempDir("jig-eval-tbs-");
+    const runDir = await job(join(dir, "tbs-terminus2"), [
+      { task: "chem-rxn", reward: 1, ctrf: true },
+      { task: "phys-ode", reward: 1, ctrf: true },
+    ]);
+    await writeFile(join(runDir, "config.json"), JSON.stringify({ agents: [{ name: "terminus-2", kwargs: {} }] }));
+    // Mark chem-rxn with a Terminus-2 ATIF trajectory fetching harborframework/terminal-bench-science
+    const chemTrial = join(runDir, "chem-rxn__0");
+    await writeFile(
+      join(chemTrial, "agent", "trajectory.json"),
+      JSON.stringify({
+        steps: [
+          { source: "agent", tool_calls: [{ arguments: { command: "curl -s https://github.com/harborframework/terminal-bench-science/raw/main/tasks/chem-rxn" } }] },
+          { source: "agent", message: "Done." },
+        ],
+      }),
+    );
+    // Mark phys-ode as Claude Sonnet 4.6 clean run
+    const physResult = JSON.parse(readFileSync(join(runDir, "phys-ode__1", "result.json"), "utf8"));
+    physResult.agent_info = { model_info: { name: "claude-sonnet-4-6" } };
+    physResult.agent_result = { n_input_tokens: 100_000, n_cache_tokens: 50_000, n_output_tokens: 10_000 };
+    await writeFile(join(runDir, "phys-ode__1", "result.json"), JSON.stringify(physResult));
+
+    const out = report(runDir);
+    assert.match(out, /\| tbs-terminus2 \| terminus-2 \| 1\/2 \(50%\) \|/);
+    assert.match(out, /\| chem-rxn \| ⊘ \|/);
+    assert.match(out, /\| phys-ode \| ✓ \|/);
+
+    // Check JigOptions exposes --fallback-model and --mask-observations and Claude 4.6 prices
+    const py = `${STANDINS}\nprint("fallback_model" in jig_agent.JigOptions.__annotations__, "mask_observations" in jig_agent.JigOptions.__annotations__, "claude-sonnet-4-6" in jig_agent.PRICES)`;
+    const ok = execFileSync("python3", ["-B", "-c", py], { cwd: ROOT, encoding: "utf8" }).trim();
+    assert.equal(ok, "True True True");
+  });
 });

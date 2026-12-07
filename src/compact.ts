@@ -8,6 +8,7 @@ const SUMMARY_REQUEST = `The conversation so far is about to be replaced by a su
 - What the user asked for, and their constraints and preferences (quote them where the wording matters).
 - What has been done so far and what you found out: file paths, function names, commands, errors and how they were solved.
 - The current state of every file you created or changed.
+- Open verification checklist: which tests or checks have passed, which failed, and which modified files still need verification.
 - What remains to be done, and the next step.
 Be specific and complete, but don't copy whole files. Reply with the summary only.`;
 
@@ -38,6 +39,67 @@ export interface CompactOptions {
   task?: { text: string; log: string };
   /** The API has just rejected the history as too long: summarize from a shortened copy straight away. */
   tooLong?: boolean;
+}
+
+export interface MaskOptions {
+  /** Number of trailing messages to keep completely verbatim (default: 4). */
+  keepRecent?: number;
+  /** Only mask tool_result strings longer than this many characters (default: 1200). */
+  minChars?: number;
+  /** Characters kept at both the start and end of each masked tool result (default: 200). */
+  keepEnds?: number;
+}
+
+/**
+ * Stage-1 zero-LLM compaction (observation masking): replaces bulky older tool_result outputs with
+ * head/tail stubs while keeping all assistant reasoning, tool calls, user prompts, and the most recent
+ * turns verbatim. Thinking blocks after the first masked message are stripped so provider signature
+ * verification stays valid. Returns undefined when no older tool outputs qualify for masking.
+ */
+export function maskObservations(
+  conversation: Conversation,
+  { keepRecent = 4, minChars = 1200, keepEnds = 200 }: MaskOptions = {},
+): { before: number; after: number; masked: number } | undefined {
+  const cutoff = Math.max(0, conversation.messages.length - keepRecent);
+  if (cutoff === 0) return undefined;
+  const before = conversation.tokens;
+  let masked = 0;
+  let firstMasked = -1;
+
+  const updated = conversation.messages.map((message, index): MessageParam => {
+    if (index < cutoff && Array.isArray(message.content)) {
+      let changed = false;
+      const content = message.content.map((block) => {
+        if (block.type !== "tool_result" || typeof block.content !== "string" || block.content.length <= minChars) return block;
+        const output = block.content;
+        const omitted = output.length - 2 * keepEnds;
+        if (omitted <= 0) return block;
+        masked++;
+        changed = true;
+        if (firstMasked === -1) firstMasked = index;
+        return {
+          ...block,
+          content: `${output.slice(0, keepEnds)}\n[… earlier tool output masked (${omitted} chars omitted to save context) …]\n${output.slice(-keepEnds)}`,
+        };
+      });
+      if (changed) return { ...message, content };
+    }
+    return message;
+  });
+
+  if (masked === 0) return undefined;
+
+  // Strip thinking/redacted_thinking blocks in assistant messages after the first masked observation so
+  // Anthropic signature validation never rejects modified earlier history.
+  const sanitized = updated.map((message, index): MessageParam => {
+    if (index <= firstMasked || message.role !== "assistant" || !Array.isArray(message.content)) return message;
+    const kept = message.content.filter((block) => block.type !== "thinking" && block.type !== "redacted_thinking");
+    if (kept.length === message.content.length) return message;
+    return { ...message, content: kept.length ? kept : [{ type: "text", text: "(continued)" }] };
+  });
+
+  conversation.replace(sanitized);
+  return { before, after: conversation.tokens, masked };
 }
 
 /**

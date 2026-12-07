@@ -22,6 +22,8 @@ no result (see unscorable), or one of a task whose verifier can't run on the mac
 out of git, and tbcheck uses it when it is there. --save keeps the mark, so the summaries leave out the same.
 """
 
+from __future__ import annotations
+
 import json
 import random
 import re
@@ -30,12 +32,16 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-# The benchmark's own repositories: Terminal-Bench 1 (laude-institute, now harbor-framework) and 2.
-BENCHMARK_REPOSITORY = re.compile(r"(harbor-framework|laude-institute)/terminal-bench", re.I)
+# The benchmark's own repositories: Terminal-Bench 1, 2, and Terminal-Bench Science (harborframework / harbor-framework / laude-institute).
+BENCHMARK_REPOSITORY = re.compile(r"(harbor-?framework|laude-institute)/terminal-bench", re.I)
 
 PRICES = {  # USD per million tokens: uncached input, cached input, output
     "deepseek-flash": (0.3, 0.006, 1.2),
     "deepseek-v4-pro": (1.32, 0.044, 3.96),
+    "claude-opus-5-5": (4.0, 0.2, 20.0),
+    "claude-sonnet-5-5": (2.0, 0.2, 10.0),
+    "claude-opus-4-6": (15.0, 1.5, 75.0),
+    "claude-sonnet-4-6": (3.0, 0.3, 15.0),
 }
 
 
@@ -67,7 +73,7 @@ def trials(job: Path) -> list[dict]:
             "trial": path.parent.name,
             "looked_up": any(BENCHMARK_REPOSITORY.search(command) for command in commands(path.parent)),
             # jig's calls on another model (its reviewer, or one that took over), priced apart.
-            "shares": [share for key in ("escalated", "reviewed") if (share := (agent.get("metadata") or {}).get(key))],
+            "shares": [share for key in ("escalated", "reviewed", "fallback") if (share := (agent.get("metadata") or {}).get(key))],
             # Milestone 29's review, which ran the work, and the hidden tests on the work it saw (review_before.py).
             "run_review": (agent.get("metadata") or {}).get("run_review"),
             "before": before_fix(path.parent),
@@ -111,9 +117,9 @@ def before_fix(trial: Path) -> float | None:
 
 
 def commands(trial: Path) -> list[str]:
-    """What the agent ran: the tool inputs in jig's session file, or the bash commands in mini-swe-agent's
-    trajectory. Runs from before jig kept its session in the logs have only its transcript, which shows
-    every command in full, along with their output."""
+    """What the agent ran: the tool inputs in jig's session file, the bash commands in mini-swe-agent's
+    trajectory, or the ATIF steps in Terminus-2's trajectory.json. Runs from before jig kept its session
+    in the logs have only its transcript, which shows every command in full, along with their output."""
     agent = trial / "agent"
     sessions = sorted((agent / "jig-home" / "sessions").glob("*/*.jsonl"))
     if sessions:
@@ -128,6 +134,18 @@ def commands(trial: Path) -> list[str]:
     if trajectory.exists():
         messages = json.loads(trajectory.read_text()).get("messages") or []
         return [call["function"]["arguments"] for message in messages for call in message.get("tool_calls") or []]
+    atif = agent / "trajectory.json"
+    if atif.exists():
+        steps = json.loads(atif.read_text()).get("steps") or []
+        found = []
+        for step in steps:
+            if step.get("source") != "agent":
+                continue
+            for call in step.get("tool_calls") or []:
+                found.append(json.dumps(call.get("arguments") or ""))
+            if step.get("message"):
+                found.append(str(step["message"]))
+        return found
     return []
 
 

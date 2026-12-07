@@ -17,6 +17,7 @@ import { changedFiles, commitPatch, patchOf, workspace } from "./evolve-workspac
 import { attemptsOf, deepseekBalance, MIN_BALANCE_CNY, nextStart, noVerdict, refusedByApi, runOrder, skipList, type TerminalBenchVerdict, type Trial, terminalBenchVerdict } from "./evolve-terminal-bench.ts";
 import { HOMES, hideAnswers } from "./hidden.ts";
 import { type Attempt, compare, type Comparison, forbiddenFiles, judgeHeldOut, judgeTrain, leakedWords, passRates, simulateReferee, split, type Verdict } from "./evolve-referee.ts";
+import { type ArchiveNode, paretoFront, parentScores, selectParent, summarizeAttempts, taskSpecialists } from "./evolve-archive.ts";
 
 const HELP = `Usage: node bench/evolve.ts <command> [options]
 
@@ -37,6 +38,7 @@ Commands:
                tasks in eval/subset.txt, in alternating rounds, each started only when it can finish
                outside DeepSeek's peak hours (weekdays 9-12 and 14-18); needs Docker, about 9 hours
   list         every candidate so far and its verdict
+  archive      show the DGM/GEPA Pareto frontier, per-task specialists and parent weights (writes pareto-archive.json)
 
 Options:
   --suite <name>      evolve2 (default: bench/evolve2, the harder suite) or evolve (milestone 14's)
@@ -44,6 +46,8 @@ Options:
   --attempts <n>      attempts per task when scoring (default: 3, as in the baseline)
   --candidates <n>    candidates for run (default: 3)
   --target <where>    for run and propose: any (the default), or loop: the loop and tools only, not the prompt
+  --from-archive      for run and propose: pick parent branch via DGM/GEPA Pareto archive instead of HEAD
+  --stepping-stones   for archive/propose/run: include scored non-accepted candidates as DGM stepping stones
   --budget <usd>      run stops once candidates have cost this much (default: 1.50)
   --seed <n>          for the split (default: 14)
   --from <label>      for analyze: the baseline run to diagnose (default: the one the split came from)
@@ -66,6 +70,8 @@ const { values, positionals } = parseArgs({
     rounds: { type: "string", default: "2" },
     "compare-with": { type: "string" },
     target: { type: "string", default: "any" },
+    "from-archive": { type: "boolean", default: false },
+    "stepping-stones": { type: "boolean", default: false },
     from: { type: "string" },
     "tb-tasks": { type: "string" },
     seed: { type: "string", default: "14" },
@@ -120,6 +126,8 @@ interface Candidate {
   branch: string;
   /** The commit it branched from. */
   base: string;
+  /** Parent archive node id when branched with --from-archive (e.g. "baseline" or "evolve2/3"). */
+  parent?: string;
   /** What the analysis found, which this candidate was asked to fix. */
   cause: string;
   /** What jig said it changed: a line, and a paragraph. */
@@ -151,6 +159,7 @@ async function main(): Promise<void> {
   else if (command === "run") await run(Number(values.candidates), Number(values.budget));
   else if (command === "tbcheck") await terminalBench(Number(arg));
   else if (command === "list") list();
+  else if (command === "archive") showArchive();
   else throw new Error(`Unknown command ${command}.\n\n${HELP}`);
 }
 
@@ -342,7 +351,17 @@ Make one change to jig that addresses it: ${WHERE[target]}. The change will be m
 async function propose(cause: string): Promise<Candidate> {
   const n = nextNumber();
   const branch = `${suite}/${n}`;
-  const base = git("rev-parse", "--short", "HEAD");
+  let parentId: string | undefined;
+  let baseRef = "HEAD";
+  if (values["from-archive"]) {
+    const includeSteppingStones = values["stepping-stones"];
+    const picked = selectParent(buildArchiveNodes(includeSteppingStones), { seed: Number(values.seed) + n, includeSteppingStones });
+    if (picked) {
+      parentId = picked.node.id;
+      if (picked.node.ref !== "HEAD" && branchExists(picked.node.ref)) baseRef = picked.node.ref;
+    }
+  }
+  const base = git("rev-parse", "--short", baseRef);
   const logs = join(LOGS, String(n));
   mkdirSync(logs, { recursive: true });
   // Outside bench/, which the candidate's sandbox hides from it, with the tasks and their answers.
@@ -352,7 +371,7 @@ async function propose(cause: string): Promise<Candidate> {
   const tree = workspace(ROOT, base);
   try {
     const failing = sandboxedFailures(tree, home);
-    console.log(`\ncandidate ${n}: ${cause}`);
+    console.log(`\ncandidate ${n}${parentId ? ` (parent ${parentId} @ ${base})` : ""}: ${cause}`);
     const stats = join(logs, "stats.json");
     const args = ["--yes", "--model", model, "--max-steps", "60", "--stats", stats, "--add-dir", home, "-"];
     const limit = JSON.parse(readFileSync(join(ROOT, loadSplit().baseline), "utf8")).settings.maxSteps;
@@ -366,7 +385,19 @@ async function propose(cause: string): Promise<Candidate> {
       commitPatch(ROOT, branch, base, patchOf(tree), [`evolve ${n}: ${subject}`, description]);
       diff = git("diff", `${base}..${branch}`);
     }
-    const candidate: Candidate = { n, branch, base, cause, subject, description, files, spent: usage ? (costOf(model, usage) ?? 0) : 0, runs: {}, ...(target() !== "any" && { target: target() }) };
+    const candidate: Candidate = {
+      n,
+      branch,
+      base,
+      ...(parentId && { parent: parentId }),
+      cause,
+      subject,
+      description,
+      files,
+      spent: usage ? (costOf(model, usage) ?? 0) : 0,
+      runs: {},
+      ...(target() !== "any" && { target: target() }),
+    };
     save(candidate, diff);
     console.log(`candidate ${n}: ${subject || "(no summary)"}: changed ${files.join(", ") || "nothing"} ($${candidate.spent.toFixed(3)})`);
     return candidate;
@@ -493,7 +524,7 @@ function list(): void {
   const share = (comparison?: Comparison) => (comparison ? `${pct(comparison.candidate)} vs ${pct(comparison.baseline)}, cost ×${comparison.costRatio?.toFixed(2) ?? "?"}` : "-");
   if (!archived().length) console.log(`No candidates on ${suite} yet: npm run evolve -- run --suite ${suite} makes them.`);
   for (const c of archived()) {
-    console.log(`\n#${c.n} ${c.verdict?.stage ?? "not scored"}  ($${c.spent.toFixed(3)})  ${c.branch}${branchExists(c.branch) ? "" : " (deleted)"}`);
+    console.log(`\n#${c.n} ${c.verdict?.stage ?? "not scored"}  ($${c.spent.toFixed(3)})  ${c.branch}${branchExists(c.branch) ? "" : " (deleted)"}${c.parent ? `  <- ${c.parent}` : ""}`);
     console.log(`  cause:    ${c.cause.slice(0, 160)}`);
     console.log(`  change:   ${c.subject}`);
     console.log(`  training: ${share(c.train)}   held out: ${share(c.heldOut)}`);
@@ -501,6 +532,72 @@ function list(): void {
     if (c.terminalBench) console.log(`  terminal-bench: ${c.terminalBench.rejected ? "rejected" : "passed"}: ${c.terminalBench.reason}`);
     if (c.decision) console.log(`  decision: ${c.decision}`);
   }
+}
+
+/** Builds DGM/GEPA archive nodes from the suite's baseline and archived candidates. */
+function buildArchiveNodes(trainOnly = false): ArchiveNode[] {
+  const current = loadSplit();
+  const trainTasks = new Set(current.train);
+  const filterAttempts = (attempts: Attempt[]) => (trainOnly ? attempts.filter((a) => trainTasks.has(a.task)) : attempts);
+  const bases = comparisonRuns(current);
+  const baseSummary = summarizeAttempts(filterAttempts(bases.flatMap((r) => r.attempts)));
+  const candidates = archived();
+  const childCounts = new Map<string, number>();
+  for (const c of candidates) {
+    const p = c.parent ?? "baseline";
+    childCounts.set(p, (childCounts.get(p) ?? 0) + 1);
+  }
+  const nodes: ArchiveNode[] = [
+    {
+      id: "baseline",
+      ref: "HEAD",
+      passRate: baseSummary.passRate,
+      costPerTask: baseSummary.costPerTask,
+      taskRates: baseSummary.taskRates,
+      children: childCounts.get("baseline") ?? 0,
+      accepted: true,
+      subject: "baseline",
+    },
+  ];
+  for (const c of candidates) {
+    const runFiles = [c.runs.train, ...(trainOnly ? [] : [c.runs.heldOut])].filter((f): f is string => !!f && existsSync(join(ROOT, f)));
+    const attempts = filterAttempts(runFiles.flatMap((f) => readRun(join(ROOT, f)).attempts));
+    const summary = attempts.length ? summarizeAttempts(attempts) : { passRate: c.heldOut?.candidate ?? c.train?.candidate ?? 0, costPerTask: baseSummary.costPerTask * (c.heldOut?.costRatio ?? c.train?.costRatio ?? 1), taskRates: {} };
+    nodes.push({
+      id: c.branch,
+      ref: branchExists(c.branch) ? c.branch : c.base,
+      parent: c.parent ?? "baseline",
+      passRate: summary.passRate,
+      costPerTask: summary.costPerTask,
+      taskRates: summary.taskRates,
+      children: childCounts.get(c.branch) ?? 0,
+      accepted: c.verdict?.stage === "accepted",
+      subject: c.subject,
+    });
+  }
+  return nodes;
+}
+
+function showArchive(): void {
+  const includeSteppingStones = values["stepping-stones"];
+  const nodes = buildArchiveNodes(includeSteppingStones);
+  const filter = { includeSteppingStones };
+  const front = paretoFront(nodes, filter);
+  const scores = parentScores(nodes, filter);
+  const specialists = taskSpecialists(nodes, filter);
+  const out = {
+    suite,
+    includeSteppingStones,
+    paretoFrontier: front.map((n) => n.id),
+    nodes,
+    parentSelection: scores.map((s) => ({ id: s.node.id, probability: Number(s.probability.toFixed(4)), inPareto: s.inPareto, specialistTasks: s.specialistTasks })),
+    taskSpecialists: Object.fromEntries(specialists),
+  };
+  writeFileSync(join(EVOLVE, "pareto-archive.json"), `${JSON.stringify(out, null, 2)}\n`);
+  console.log(`Pareto frontier (${front.length} of ${scores.length} eligible nodes${includeSteppingStones ? ", stepping-stones enabled on split.train" : ""}):`);
+  for (const n of front) console.log(`  - ${n.id}: pass=${pct(n.passRate, 1)}, cost=$${n.costPerTask.toFixed(4)}/attempt, children=${n.children}${n.subject ? ` (${n.subject})` : ""}`);
+  console.log(`\nParent selection weights (saved -> bench/${suite}/pareto-archive.json):`);
+  for (const s of scores) console.log(`  - ${s.node.id}: p=${pct(s.probability, 1)}${s.inPareto ? " [Pareto]" : ""}${s.specialistTasks.length ? ` [specialist on ${s.specialistTasks.length} task(s)]` : ""}`);
 }
 
 /** The --target given, checked. */
