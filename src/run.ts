@@ -140,6 +140,7 @@ const OPTIONS = {
   resume: { type: "string" },
   sessions: { type: "boolean", default: false },
   "compact-at": { type: "string", default: "200000" },
+  "mask-observations": { type: "boolean", default: false },
   cwd: { type: "string", short: "C", default: "." },
   "add-dir": { type: "string", multiple: true, default: [] },
   "max-steps": { type: "string", default: "50" },
@@ -149,6 +150,7 @@ const OPTIONS = {
   "finish-gate": { type: "boolean", default: false },
   "wrap-up": { type: "boolean", default: true },
   escalate: { type: "string" },
+  "fallback-model": { type: "string" },
   subagents: { type: "boolean", default: true },
   tools: { type: "string" },
   stats: { type: "string" },
@@ -460,7 +462,7 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
   };
   const newSubagentModel = () => {
     const system = subagentPrompt(cwd, { instructions, sandboxLimits: sandbox?.limits, dirs, tools: named(researchTools) });
-    return metered(createModel({ model, effort, api, ...reach, quiet: true, system, tools: researchTools, count }), true);
+    return metered(createModel({ model, effort: effortFor(model, api, effort, "subagent"), api, ...reach, quiet: true, system, tools: researchTools, count }), true);
   };
   const subagents: SubagentSetup = {
     callModel: newSubagentModel(),
@@ -486,7 +488,7 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
     if (!reviewing) return undefined;
     const system = subagentPrompt(cwd, { instructions, sandboxLimits: sandbox?.limits, dirs, tools: named(researchTools) });
     const api = (values.api ?? defaultApi(reviewing)) as Api;
-    const callModel = metered(createModel({ model: reviewing, effort, api, ...reach, quiet: true, system, tools: researchTools, count }), true, { kind: "reviewed", model: reviewing });
+    const callModel = metered(createModel({ model: reviewing, effort: effortFor(reviewing, api, effort, "review"), api, ...reach, quiet: true, system, tools: researchTools, count }), true, { kind: "reviewed", model: reviewing });
     return reviewer(reviewing, { ...subagents, tools: researchTools, callModel, maxSteps: REVIEW_MAX_STEPS });
   };
   const withSubagents = values.subagents && (toolNames?.includes("subagent") ?? true);
@@ -500,8 +502,9 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
   let tools = toolsFrom(extensions);
   // What the model is given besides the messages, for the session to record (see jig sessions export).
   let context: { system: string; tools: Tool["definition"][] } | undefined;
-  // With --escalate, the model that takes over: newModel makes it too, with the same system prompt and tools.
+  // With --escalate / --fallback-model, secondary models share the same system prompt and tools.
   let escalation: AgentOptions["escalate"];
+  let fallback: AgentOptions["fallback"];
   const newModel = () => {
     const prompt = {
       instructions,
@@ -519,6 +522,10 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
     const stronger = values.escalate;
     escalation = stronger
       ? { model: stronger, callModel: metered(createModel({ model: stronger, effort, api: (values.api ?? defaultApi(stronger)) as Api, ...reach, system, tools, count }), false, { kind: "escalated", model: stronger }) }
+      : undefined;
+    const backup = values["fallback-model"];
+    fallback = backup
+      ? { model: backup, callModel: metered(createModel({ model: backup, effort, api: (values.api ?? defaultApi(backup)) as Api, ...reach, system, tools, count }), false, { kind: "fallback", model: backup }) }
       : undefined;
     return metered(createModel({ model, effort, api, ...reach, system, tools, count }));
   };
@@ -640,6 +647,8 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
   const agent: AgentOptions = {
     callModel: newModel(),
     escalate: escalation,
+    fallback,
+    maskObservations: values["mask-observations"],
     tools,
     cwd,
     dirs,
@@ -921,6 +930,7 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
       refreshSkills();
       agent.callModel = newModel();
       agent.escalate = escalation;
+      agent.fallback = fallback;
       subagents.callModel = newSubagentModel();
       conversation = new Conversation(SessionFile.create(cwd, model));
       conversation.describe(context);

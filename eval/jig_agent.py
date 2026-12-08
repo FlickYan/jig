@@ -70,6 +70,8 @@ PRICES = {
     "deepseek-v4-pro": (1.32, 0.044, 3.96),
     "claude-opus-5-5": (4.0, 0.2, 20.0),
     "claude-sonnet-5-5": (2.0, 0.2, 10.0),
+    "claude-opus-4-6": (15.0, 1.5, 75.0),
+    "claude-sonnet-4-6": (3.0, 0.3, 15.0),
 }
 
 
@@ -117,6 +119,12 @@ class JigOptions(InstalledAgentOptions):
     )
     escalate: Annotated[str | None, Cli("--escalate")] = Field(
         default=None, description="jig's --escalate: a model that takes over once a test run fails"
+    )
+    fallback_model: Annotated[str | None, Cli("--fallback-model")] = Field(
+        default=None, description="jig's --fallback-model: model to retry a step when the primary model declines (refusal)"
+    )
+    mask_observations: Annotated[bool | None, Cli("--mask-observations")] = Field(
+        default=None, description="jig's --mask-observations: stage-1 zero-LLM observation masking before full summarization"
     )
     run_reviewer: str | None = Field(
         default=None,
@@ -220,7 +228,7 @@ class Jig(BaseInstalledAgent):
         secret = key
         upstream = next((origin for prefix, origin in UPSTREAMS.items() if model.startswith(prefix)), None)
         if self.options.key_proxy and upstream:
-            others = [m for m in (self.options.reviewer, self.options.escalate) if m and not m.startswith(model.split("-")[0])]
+            others = [m for m in (self.options.reviewer, self.options.escalate, self.options.fallback_model) if m and not m.startswith(model.split("-")[0])]
             if others:
                 raise ValueError(f"With the key proxy, jig's other models must be {model}'s provider's, not {others[0]}: or set key_proxy=false.")
             proxy = proxy_for(upstream, key)

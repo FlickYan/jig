@@ -7,7 +7,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { failedTestRun, MAX_STOP_BLOCKS, runAgent, runsSomething, SAME_STEPS, WRAP_UP, type AgentOptions, type Reviewer, type ReviewVerdict } from "../src/agent.ts";
 import { Conversation } from "../src/conversation.ts";
 import { OutputFiles } from "../src/tools/bash.ts";
-import type { CallModel, ModelTurn } from "../src/model.ts";
+import { type CallModel, effortFor, type ModelTurn } from "../src/model.ts";
 import { toChatMessages } from "../src/openai.ts";
 import { TOOLS, type Tool } from "../src/tools/index.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
@@ -1237,5 +1237,51 @@ describe("--keep-inputs in the loop", () => {
     assert.equal((await runAgent(conversation, options, controller.signal)).stop, "interrupted");
     assert.equal(resultsIn(messages[2])[0].content, "hi\n\nExit code: 0");
     assert.deepEqual(notices, []);
+  });
+});
+
+describe("Claude adaptive effort and refusal fallback recovery", () => {
+  it("defaults Claude to medium effort on the main loop and low effort on auxiliary roles unless pinned", () => {
+    assert.equal(effortFor("claude-opus-5-5", "anthropic"), "medium");
+    assert.equal(effortFor("claude-opus-5-5", "anthropic", undefined, "main"), "medium");
+    assert.equal(effortFor("claude-opus-5-5", "anthropic", undefined, "subagent"), "low");
+    assert.equal(effortFor("claude-opus-5-5", "anthropic", undefined, "review"), "low");
+    assert.equal(effortFor("claude-opus-5-5", "anthropic", undefined, "compact"), "low");
+    assert.equal(effortFor("claude-opus-5-5", "anthropic", "high", "subagent"), "high");
+    assert.equal(effortFor("deepseek-flash", "anthropic", undefined, "subagent"), undefined);
+    assert.equal(effortFor("gpt-5", "openai", undefined, "main"), undefined);
+  });
+
+  it("recovers from a safety refusal via --fallback-model without polluting history", async () => {
+    const events: string[] = [];
+    const notices: string[] = [];
+    const fallbackCalls: number[] = [];
+    const fallback = {
+      model: "deepseek-v4-pro",
+      callModel: async (msgs: MessageParam[]) => {
+        fallbackCalls.push(msgs.length);
+        return reply([text("Recovered cleanly via fallback.")]);
+      },
+    };
+    const { options, conversation } = setup([reply([text("I must decline")], "refusal")], {
+      fallback,
+      count: (e) => events.push(e),
+      ui: { toolCall() {}, toolResult() {}, notice: (n) => void notices.push(n) },
+    });
+    const res = await runAgent(conversation, options);
+    assert.equal(res.stop, "end_turn");
+    assert.equal(res.text, "Recovered cleanly via fallback.");
+    assert.equal(res.fallback?.model, "deepseek-v4-pro");
+    assert.equal(res.fallback?.calls, 1);
+    assert.deepEqual(events, ["reply.refused", "reply.fallback"]);
+    assert.deepEqual(fallbackCalls, [1], "refused reply stayed out of history");
+    assert.ok(notices.some((n) => n.includes("retrying step 1 on fallback model deepseek-v4-pro")));
+
+    // If the fallback also refuses, the run ends cleanly with refusal
+    const bothRefuse = { model: "backup", callModel: async () => reply([text("No")], "refusal") };
+    const s2 = setup([reply([text("No")], "refusal")], { fallback: bothRefuse });
+    const res2 = await runAgent(s2.conversation, s2.options);
+    assert.equal(res2.stop, "refusal");
+    assert.equal(s2.conversation.messages.length, 1);
   });
 });

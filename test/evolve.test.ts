@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { failingTests, readAttemptLog, replySummary, taskWords } from "../bench/evolve-analysis.ts";
 import { changedFiles, commitPatch, patchOf, workspace } from "../bench/evolve-workspace.ts";
+import { type ArchiveNode, dominates, paretoFront, parentScores, selectParent, summarizeAttempts, taskSpecialists } from "../bench/evolve-archive.ts";
 import { type Attempt, compare, forbiddenFiles, judgeHeldOut, judgeTrain, leakedWords, passRates, simulateReferee, split } from "../bench/evolve-referee.ts";
 import { attemptsOf, nextStart, noVerdict, refusedByApi, runOrder, skipList, terminalBenchVerdict } from "../bench/evolve-terminal-bench.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
@@ -370,5 +371,59 @@ describe("the Terminal-Bench check", () => {
 
   it("alternates the sides, so that the service's changes fall on both", () => {
     assert.deepEqual(runOrder(2).map(({ side, round }) => `${side} ${round}`), ["baseline 1", "candidate 1", "candidate 2", "baseline 2"]);
+  });
+});
+
+describe("DGM/GEPA open-ended Pareto archive", () => {
+  const nodes: ArchiveNode[] = [
+    { id: "baseline", ref: "HEAD", passRate: 0.6, costPerTask: 0.02, taskRates: { t1: 1, t2: 0.5, t3: 0.3 }, children: 4, accepted: true },
+    { id: "evolve2/1", ref: "evolve2/1", parent: "baseline", passRate: 0.8, costPerTask: 0.025, taskRates: { t1: 1, t2: 1, t3: 0.4 }, children: 0, accepted: true },
+    { id: "evolve2/2", ref: "evolve2/2", parent: "baseline", passRate: 0.7, costPerTask: 0.01, taskRates: { t1: 0.5, t2: 0.6, t3: 1.0 }, children: 0, accepted: true },
+    { id: "evolve2/3", ref: "evolve2/3", parent: "baseline", passRate: 0.65, costPerTask: 0.03, taskRates: { t1: 0.5, t2: 0.5, t3: 0.5 }, children: 0, accepted: true },
+    { id: "evolve2/4", ref: "evolve2/4", parent: "baseline", passRate: 0.95, costPerTask: 0.005, taskRates: { t1: 1, t2: 1, t3: 1 }, children: 0, accepted: false },
+  ];
+
+  it("extracts the non-dominated (passRate, cost) Pareto frontier from accepted nodes only", () => {
+    assert.equal(dominates(nodes[2], nodes[0]), true, "evolve2/2 dominates baseline (higher passRate and half cost)");
+    assert.equal(dominates(nodes[1], nodes[2]), false, "evolve2/1 has higher passRate but higher cost than evolve2/2");
+    assert.deepEqual(
+      paretoFront(nodes).map((n) => n.id),
+      ["evolve2/1", "evolve2/2"],
+      "keeps both high-accuracy and low-cost Pareto optima, drops dominated and rejected nodes",
+    );
+  });
+
+  it("tracks GEPA per-task specialists and weights DGM performance × novelty × Pareto diversity", () => {
+    const spec = taskSpecialists(nodes);
+    assert.deepEqual(spec.get("t3"), ["evolve2/2"], "evolve2/2 is the unique specialist on t3");
+    assert.deepEqual(spec.get("t2"), ["evolve2/1"]);
+    const scores = parentScores(nodes);
+    const byId = new Map(scores.map((s) => [s.node.id, s]));
+    assert.ok(Math.abs(scores.reduce((acc, s) => acc + s.probability, 0) - 1) < 1e-9);
+    assert.ok(byId.get("evolve2/1")!.weight > byId.get("baseline")!.weight, "unexplored Pareto front beats explored dominated baseline");
+    assert.ok(byId.get("evolve2/2")!.weight > byId.get("evolve2/3")!.weight, "Pareto specialist beats dominated sibling");
+    // Novelty penalty: giving evolve2/1 many children lowers its selection weight
+    const crowded = nodes.map((n) => (n.id === "evolve2/1" ? { ...n, children: 8 } : n));
+    const afterCrowd = new Map(parentScores(crowded).map((s) => [s.node.id, s]));
+    assert.ok(afterCrowd.get("evolve2/1")!.weight < byId.get("evolve2/1")!.weight);
+    // Seeded selection is reproducible
+    assert.equal(selectParent(nodes, { seed: 42 })?.node.id, selectParent(nodes, { seed: 42 })?.node.id);
+    assert.equal(selectParent(nodes, { deterministic: true })?.node.id, scores[0].node.id);
+    const sum = summarizeAttempts(runOf({ t1: 3, t2: 1 }, 0.02));
+    assert.ok(Math.abs(sum.passRate - 2 / 3) < 1e-9 && Math.abs(sum.costPerTask - 0.02) < 1e-9);
+    // Stepping-stone mode includes scored non-accepted candidates while ignoring unscored broken ones
+    const withBroken: ArchiveNode[] = [
+      ...nodes,
+      { id: "evolve2/5", ref: "evolve2/5", parent: "baseline", passRate: 0, costPerTask: 0, taskRates: {}, children: 0, accepted: false },
+    ];
+    assert.deepEqual(
+      paretoFront(withBroken, { includeSteppingStones: true }).map((n) => n.id),
+      ["evolve2/4"],
+      "stepping-stone mode lets a scored non-accepted candidate enter the Pareto frontier",
+    );
+    assert.ok(
+      !parentScores(withBroken, { includeSteppingStones: true }).some((s) => s.node.id === "evolve2/5"),
+      "unscored broken candidates stay excluded even in stepping-stone mode",
+    );
   });
 });

@@ -6,6 +6,8 @@ export const PRICES: Record<string, { input: number; cacheRead: number; output: 
   "deepseek-v4-pro": { input: 1.32, cacheRead: 0.044, output: 3.96 },
   "claude-opus-5-5": { input: 4, cacheRead: 0.2, output: 20 },
   "claude-sonnet-5-5": { input: 2, cacheRead: 0.2, output: 10 },
+  "claude-opus-4-6": { input: 15, cacheRead: 1.5, output: 75 },
+  "claude-sonnet-4-6": { input: 3, cacheRead: 0.3, output: 15 },
 };
 
 /** What a model's usage cost, or undefined for a model without a price. Cache writes count as input. */
