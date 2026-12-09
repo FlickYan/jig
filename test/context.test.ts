@@ -9,7 +9,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { runAgent, type AgentOptions } from "../src/agent.ts";
 import { compact, maskObservations } from "../src/compact.ts";
-import { Conversation } from "../src/conversation.ts";
+import { Conversation, estimateTokens } from "../src/conversation.ts";
 import { loadMemories } from "../src/memory.ts";
 import { type CallModel, type ModelTurn, tooLong } from "../src/model.ts";
 import { overview, overviewLimits, type Part } from "../src/overview.ts";
@@ -836,5 +836,17 @@ describe("two-stage compaction (observation masking + verification checklist)", 
     await runAgent(conv2, { ...options(fakeModel([reply([text("Verified.")])], summaries2), 200), maskObservations: true });
     assert.equal(summaries2.length, 1);
     assert.match(String(summaries2[0].at(-1)?.content), /Open verification checklist/);
+  });
+
+  it("estimates conversation token counts accurately without JSON.stringify allocation (M37)", () => {
+    const sample = [
+      { role: "user", content: "Explain why BM25 needs an inverted index." },
+      { role: "assistant", content: [{ type: "text", text: "A".repeat(4000) }, { type: "tool_use", id: "t1", name: "read_file", input: { path: "src/bm25.py", limit: 200 } }] },
+    ];
+    const exact = Math.ceil(JSON.stringify(sample).length / 4);
+    const est = estimateTokens(sample);
+    assert.ok(Math.abs(est - exact) <= 10, `estimateTokens (${est}) should track JSON.stringify (${exact}) closely`);
+    assert.equal(estimateTokens(undefined), 1);
+    assert.equal(estimateTokens(""), 1);
   });
 });

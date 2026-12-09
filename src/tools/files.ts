@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { assertVisible, hiddenTest, isInside, resolveInRoot, SAFE_GIT, withoutKeys } from "./util.ts";
 
 /** Directories that are never worth searching when nobody added them to git: walks and untracked files skip them. */
@@ -52,9 +52,10 @@ export async function listFiles(root: string, path = ".", dirs: string[] = [], h
   // Shown relative to the project, or in full in an --add-dir directory.
   const shown = isInside(root, abs) ? relative(root, abs) : abs;
   if (info.isFile()) return { files: [shown], capped: false, gitTimedOut: false };
-  const ignored = await ignoredByGit(abs, signal);
   const git = { timedOut: false };
-  let files = ignored ? null : await gitFiles(abs, git, signal);
+  const gitState = await gitDirState(abs, git, signal);
+  const ignored = gitState === "ignored";
+  let files = gitState === "tracked" ? await gitFiles(abs, git, signal) : null;
   let capped = false;
   if (!files) {
     // A path git ignores that the model named is walked whole but for .git: most packages in node_modules
@@ -72,9 +73,8 @@ export async function listFiles(root: string, path = ".", dirs: string[] = [], h
 /**
  * The first `limit` of the files, in their order, whose real path the file tools don't hide (see
  * hiddenTest): a link in the project, or the walk of / that --add-dir / allows, could reach a hidden one,
- * or jig's own directory. It costs a realpath a file, which for all the files of a large repository takes
- * seconds, so it runs only on the files a tool uses: those grep reads (20,000 took half a second on
- * Linux), or glob shows. `total` counts the files it didn't get to without checking them.
+ * or jig's own directory. Resolves each unique parent directory's realpath once and only invokes per-file
+ * realpath on symlinks — semantically identical to per-file realpath with far fewer kernel syscalls.
  */
 export async function firstVisible(
   root: string,
@@ -85,15 +85,31 @@ export async function firstVisible(
 ): Promise<{ files: string[]; total: number }> {
   const hides = hiddenTest(hidden, [root, ...dirs]);
   const visible: string[] = [];
+  const dirReal = new Map<string, string>();
+  const resolveDir = async (dir: string): Promise<string> => {
+    const cached = dirReal.get(dir);
+    if (cached !== undefined) return cached;
+    const real = await realpath(dir).catch(() => "");
+    dirReal.set(dir, real);
+    return real;
+  };
   let looked = 0;
-  while (visible.length < limit && looked < files.length) {
-    // As many at a time as are still wanted, since few files are hidden.
-    const batch = files.slice(looked, looked + limit - visible.length);
-    looked += batch.length;
-    const real = await Promise.all(batch.map((file) => realpath(resolve(root, file)).catch(() => "")));
-    for (const [i, file] of batch.entries()) {
-      if (!real[i] || !hides(real[i])) visible.push(file);
+  for (; looked < files.length && visible.length < limit; looked++) {
+    const file = files[looked];
+    const abs = resolve(root, file);
+    const info = lstatSync(abs, { throwIfNoEntry: false });
+    if (!info) {
+      visible.push(file);
+      continue;
     }
+    let real: string;
+    if (info.isSymbolicLink()) {
+      real = await realpath(abs).catch(() => "");
+    } else {
+      const parentReal = await resolveDir(dirname(abs));
+      real = parentReal ? join(parentReal, basename(abs)) : "";
+    }
+    if (!real || !hides(real)) visible.push(file);
   }
   return { files: visible, total: visible.length + files.length - looked };
 }
@@ -124,15 +140,20 @@ async function gitFiles(dir: string, git: { timedOut: boolean }, signal?: AbortS
 }
 
 /**
- * Whether git ignores dir itself, as it often does node_modules/: git then lists nothing in it, and grep
- * said "No matches." there for text that was in it. Not when git tracks files in dir (a tracked build/ is
- * git's list), nor at a nested repository's top, which its own git lists. False outside a git repository.
+ * Whether git ignores dir itself, tracks it, or dir is outside any git repository:
+ * - "ignored": exit 0 (git ignores dir, e.g. node_modules/)
+ * - "tracked": exit 1 (inside a git repo and not ignored)
+ * - "outside": exit 128 or git missing/error (skip doomed git ls-files spawns)
  */
-function ignoredByGit(dir: string, signal?: AbortSignal): Promise<boolean> {
+function gitDirState(dir: string, git: { timedOut: boolean }, signal?: AbortSignal): Promise<"ignored" | "tracked" | "outside"> {
   const args = [...SAFE_GIT, "check-ignore", "-q", "--", "."];
   return new Promise((resolve) => {
-    // 0 when ignored, 1 when not, 128 outside a repository.
-    execFile("git", args, gitOptions(dir, signal), (err) => resolve(!err));
+    execFile("git", args, gitOptions(dir, signal), (err) => {
+      if (err?.killed) git.timedOut = true;
+      if (!err) resolve("ignored");
+      else if ((err as { code?: unknown }).code === 1) resolve("tracked");
+      else resolve("outside");
+    });
   });
 }
 

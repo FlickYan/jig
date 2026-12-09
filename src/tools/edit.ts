@@ -74,7 +74,7 @@ export const editTool: Tool = {
     await writeFile(file, edited);
     await versions.record(file);
     if (loose) ctx.count?.("edit.tolerant");
-    const line = text.slice(0, at).split("\n").length;
+    const line = lineAt(text, at);
     // A loose match is said to be one, so the model copies the file's own text next time.
     const how = loose ? ` (old_string matched only ${loose.ignoring})` : "";
     const done = `Edited ${path}: replaced ${lineCount(oldText)} at line ${line} with ${lineCount(newText)}${how}.`;
@@ -179,16 +179,19 @@ function explainMissing(path: string, text: string, oldText: string): string {
   while (wanted.length > 1 && wanted[0] === "") wanted.shift();
 
   // Where old_string would match if whitespace didn't count: first as whole lines with other indentation.
-  let starts = linesWhere(fileLines, wanted, (line, want) => line.trim() === want);
+  const trimmedFile = fileLines.map((line) => line.trim());
+  let starts = linesWhere(trimmedFile, wanted, (line, want) => line === want);
   const last = wanted.length - 1;
   const squeezed = wanted.map(squeeze);
   const loose = starts.length === 0 && wanted.some((line) => line !== "");
   if (loose) {
     // Failing that, with any spacing at all, and its first and last lines may be parts of lines (the end
     // of one, the start of the other, or any part of a single line), as when it began mid-line. Each line
-    // is squeezed as it is compared: a squeezed copy of the whole file tripled the memory a miss took.
-    starts = linesWhere(fileLines, squeezed, (fileLine, want, j) => {
-      const line = squeeze(fileLine);
+    // is squeezed lazily at most once, keeping memory bounded while avoiding O(N * M) regex rescans.
+    const squeezedCache: (string | undefined)[] = new Array(fileLines.length);
+    const squeezedAt = (idx: number): string => (squeezedCache[idx] ??= squeeze(fileLines[idx]));
+    starts = linesWhereIndex(fileLines.length, squeezed, (idx, want, j) => {
+      const line = squeezedAt(idx);
       if (last === 0) return line.includes(want);
       return j === 0 ? line.endsWith(want) : j === last ? line.startsWith(want) : line === want;
     });
@@ -217,7 +220,7 @@ function explainMissing(path: string, text: string, oldText: string): string {
     return `${missing} Ignoring whitespace it matches ${starts.length} places (starting at ${where}), so the whitespace differs and more context is needed.`;
   }
   const first = wanted.find((line) => line !== "");
-  const at = first === undefined ? -1 : fileLines.findIndex((line) => line.trim() === first);
+  const at = first === undefined ? -1 : trimmedFile.indexOf(first);
   if (first !== undefined && at !== -1) {
     return (
       `${missing} Its first line matches line ${at + 1}, but the lines after it differ. The file there reads:\n` +
@@ -227,6 +230,13 @@ function explainMissing(path: string, text: string, oldText: string): string {
   return `${missing} It must match exactly, including whitespace and indentation. Read the file again to see its current content.`;
 }
 
+/** 1-based line number of character offset `at`, without slicing or splitting the file. */
+function lineAt(text: string, at: number): number {
+  let line = 1;
+  for (let i = text.indexOf("\n"); i !== -1 && i < at; i = text.indexOf("\n", i + 1)) line++;
+  return line;
+}
+
 /** The file lines at which every wanted line, in turn, fits. */
 function linesWhere(
   fileLines: string[],
@@ -234,8 +244,36 @@ function linesWhere(
   fits: (line: string, want: string, j: number) => boolean,
 ): number[] {
   const starts: number[] = [];
-  for (let i = 0; i + wanted.length <= fileLines.length; i++) {
-    if (wanted.every((want, j) => fits(fileLines[i + j], want, j))) starts.push(i);
+  const limit = fileLines.length - wanted.length;
+  for (let i = 0; i <= limit; i++) {
+    let ok = true;
+    for (let j = 0; j < wanted.length; j++) {
+      if (!fits(fileLines[i + j], wanted[j], j)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) starts.push(i);
+  }
+  return starts;
+}
+
+function linesWhereIndex(
+  totalLines: number,
+  wanted: string[],
+  fits: (idx: number, want: string, j: number) => boolean,
+): number[] {
+  const starts: number[] = [];
+  const limit = totalLines - wanted.length;
+  for (let i = 0; i <= limit; i++) {
+    let ok = true;
+    for (let j = 0; j < wanted.length; j++) {
+      if (!fits(i + j, wanted[j], j)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) starts.push(i);
   }
   return starts;
 }

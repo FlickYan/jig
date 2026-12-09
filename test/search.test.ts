@@ -364,6 +364,23 @@ describe("grep's limits", () => {
     setTimeout(() => controller.abort("the time limit (--time-limit) was reached"), 200);
     await assert.rejects(grepTool.run({ pattern: SLOW_PATTERN }, { ...ctx, signal: controller.signal }), /grep stopped: the time limit \(--time-limit\) was reached\./);
   });
+
+  it("reuses its idle worker cleanly, supports parallel greps, and preserves negative-lookahead/alternation accuracy (M37)", async () => {
+    const ctx = await project(false, {
+      "a.ts": "foo\nbar\nbaz_target_123\n",
+      "b.ts": "alpha_unique_symbol\nfoo bar\n",
+    });
+    const [r1, r2, r3, r4] = await Promise.all([
+      grepTool.run({ pattern: "alpha_unique_symbol" }, ctx),
+      grepTool.run({ pattern: "baz_.*123" }, ctx),
+      grepTool.run({ pattern: "foo(?!\\s)" }, ctx),
+      grepTool.run({ pattern: "alpha_unique_symbol|baz_target_123" }, ctx),
+    ]);
+    assert.equal(r1, "b.ts:1: alpha_unique_symbol");
+    assert.equal(r2, "a.ts:3: baz_target_123");
+    assert.equal(r3, "a.ts:1: foo", "negative lookahead against whitespace must still match line-end foo");
+    assert.equal(r4, "a.ts:3: baz_target_123\nb.ts:1: alpha_unique_symbol");
+  });
 });
 
 describe("glob", () => {

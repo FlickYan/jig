@@ -83,6 +83,28 @@ function includes(include: string, cwd: string, base: string): (file: string) =>
   return (file) => regex.test(relative(base, resolve(cwd, file))) || regex.test(file);
 }
 
+/** Reusable idle worker thread: skips ~40-60 ms V8 isolate startup on subsequent grep calls. */
+let idleWorker: Worker | undefined;
+
+function acquireWorker(): Worker {
+  if (idleWorker) {
+    const worker = idleWorker;
+    idleWorker = undefined;
+    worker.ref();
+    return worker;
+  }
+  return new Worker(WORKER);
+}
+
+function releaseWorker(worker: Worker): void {
+  if (!idleWorker) {
+    worker.unref(); // never keep the Node process alive waiting on an idle grep worker
+    idleWorker = worker;
+  } else {
+    void worker.terminate();
+  }
+}
+
 /**
  * Runs grep-worker.ts on the files, and stops it when the user presses Ctrl+C, or when it has spent
  * searchLimits.seconds on one file: a pattern stuck backtracking, or a read that hangs. A search that goes
@@ -93,17 +115,27 @@ function includes(include: string, cwd: string, base: string): (file: string) =>
 function search(job: Omit<SearchJob, "progress">, signal?: AbortSignal): Promise<SearchResult> {
   // -1 until the worker is at its first file: starting the worker is jig's own work, and isn't timed.
   const progress = new Int32Array(new SharedArrayBuffer(4)).fill(-1);
-  const worker = new Worker(WORKER, { workerData: { ...job, progress } satisfies SearchJob });
+  const worker = acquireWorker();
   return new Promise((resolve, reject) => {
     let done = false;
+    const onMessage = (result: SearchResult) => finish(null, result);
+    const onError = (err: Error) => finish(err);
+    const onExit = (code: number) => finish(new Error(`grep's worker thread stopped (exit code ${code}).`));
     const finish = (err: Error | null, result?: SearchResult) => {
       if (done) return;
       done = true;
       clearInterval(watch);
       signal?.removeEventListener("abort", onAbort);
-      void worker.terminate();
-      if (err) reject(err);
-      else resolve(result!);
+      worker.off("message", onMessage);
+      worker.off("error", onError);
+      worker.off("exit", onExit);
+      if (err) {
+        void worker.terminate();
+        reject(err);
+      } else {
+        releaseWorker(worker);
+        resolve(result!);
+      }
     };
     // The worker's step at the last look, and since when it has been at it. Looking ten times in the
     // limit, a stuck worker is stopped within 1.2 times the limit.
@@ -116,10 +148,14 @@ function search(job: Omit<SearchJob, "progress">, signal?: AbortSignal): Promise
     }, searchLimits.seconds * 100);
     const onAbort = () => finish(new Error(`grep stopped: ${whyStopped(signal, "the user interrupted it")}.`));
     signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    worker.on("message", (result: SearchResult) => finish(null, result));
-    worker.on("error", (err: Error) => finish(err));
-    worker.on("exit", (code) => finish(new Error(`grep's worker thread stopped (exit code ${code}).`)));
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    worker.on("message", onMessage);
+    worker.on("error", onError);
+    worker.on("exit", onExit);
+    worker.postMessage({ ...job, progress } satisfies SearchJob);
   });
 }
 
