@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, it } from "node:test";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -311,6 +312,83 @@ describe("MCP", () => {
       assert.equal(results.match(/A hook checked this result and reported:\\npid checked/g)?.length, 2);
     } finally {
       api.close();
+    }
+  });
+
+  it("connects to Streamable HTTP MCP servers with expanded auth headers (M34)", async () => {
+    const seenAuth: string[] = [];
+    const server = createServer(async (req, res) => {
+      seenAuth.push(String(req.headers.authorization ?? ""));
+      if (req.method === "DELETE") {
+        res.writeHead(200).end();
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (body.id === undefined) {
+        res.writeHead(202).end();
+        return;
+      }
+      let result: unknown;
+      if (body.method === "initialize") {
+        result = {
+          protocolVersion: (body.params?.protocolVersion as string) ?? "2025-03-26",
+          capabilities: { tools: {} },
+          serverInfo: { name: "cuemem-http", version: "0.12.0" },
+        };
+      } else if (body.method === "tools/list") {
+        result = {
+          tools: [
+            {
+              name: "recall",
+              description: "Recall long-term memories.",
+              inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+              annotations: { readOnlyHint: true },
+            },
+            {
+              name: "remember",
+              description: "Store a new memory.",
+              inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+            },
+          ],
+        };
+      } else if (body.method === "tools/call") {
+        const params = body.params as { name: string; arguments: Record<string, unknown> };
+        result = { content: [{ type: "text", text: `${params.name}:${JSON.stringify(params.arguments)}` }] };
+      } else {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "unknown" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const prev = process.env.JIG_TEST_MCP_TOKEN;
+    process.env.JIG_TEST_MCP_TOKEN = "canary-bearer-token";
+    try {
+      const connected = await connect({
+        cuemem: {
+          url: `http://127.0.0.1:${port}/mcp`,
+          headers: { Authorization: "Bearer ${JIG_TEST_MCP_TOKEN}" },
+        },
+      });
+      assert.deepEqual(connected.errors, []);
+      assert.deepEqual(connected.status, ['MCP server "cuemem": 2 tools']);
+      const recall = connected.tools.find((t) => t.definition.name === "mcp__cuemem__recall")!;
+      const remember = connected.tools.find((t) => t.definition.name === "mcp__cuemem__remember")!;
+      assert.equal(recall.kind, "read");
+      assert.equal(remember.kind, "external");
+      assert.equal(await recall.run({ query: "coffee" }, context()), 'recall:{"query":"coffee"}');
+      assert.ok(seenAuth.every((header) => header === "Bearer canary-bearer-token"), `unexpected auth headers: ${seenAuth.join(", ")}`);
+    } finally {
+      if (prev === undefined) delete process.env.JIG_TEST_MCP_TOKEN;
+      else process.env.JIG_TEST_MCP_TOKEN = prev;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

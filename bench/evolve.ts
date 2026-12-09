@@ -17,7 +17,16 @@ import { changedFiles, commitPatch, patchOf, workspace } from "./evolve-workspac
 import { attemptsOf, deepseekBalance, MIN_BALANCE_CNY, nextStart, noVerdict, refusedByApi, runOrder, skipList, type TerminalBenchVerdict, type Trial, terminalBenchVerdict } from "./evolve-terminal-bench.ts";
 import { HOMES, hideAnswers } from "./hidden.ts";
 import { type Attempt, compare, type Comparison, forbiddenFiles, judgeHeldOut, judgeTrain, leakedWords, passRates, simulateReferee, split, type Verdict } from "./evolve-referee.ts";
-import { type ArchiveNode, paretoFront, parentScores, selectParent, summarizeAttempts, taskSpecialists } from "./evolve-archive.ts";
+import {
+  type ArchiveNode,
+  formatCrossoverBrief,
+  paretoFront,
+  parentScores,
+  selectCrossoverPair,
+  selectParent,
+  summarizeAttempts,
+  taskSpecialists,
+} from "./evolve-archive.ts";
 
 const HELP = `Usage: node bench/evolve.ts <command> [options]
 
@@ -47,6 +56,7 @@ Options:
   --candidates <n>    candidates for run (default: 3)
   --target <where>    for run and propose: any (the default), or loop: the loop and tools only, not the prompt
   --from-archive      for run and propose: pick parent branch via DGM/GEPA Pareto archive instead of HEAD
+  --crossover         for run and propose: GEPA multi-parent synthesis pairing primary parent with a complementary peer (implies --from-archive)
   --stepping-stones   for archive/propose/run: include scored non-accepted candidates as DGM stepping stones
   --budget <usd>      run stops once candidates have cost this much (default: 1.50)
   --seed <n>          for the split (default: 14)
@@ -71,6 +81,7 @@ const { values, positionals } = parseArgs({
     "compare-with": { type: "string" },
     target: { type: "string", default: "any" },
     "from-archive": { type: "boolean", default: false },
+    crossover: { type: "boolean", default: false },
     "stepping-stones": { type: "boolean", default: false },
     from: { type: "string" },
     "tb-tasks": { type: "string" },
@@ -128,6 +139,8 @@ interface Candidate {
   base: string;
   /** Parent archive node id when branched with --from-archive (e.g. "baseline" or "evolve2/3"). */
   parent?: string;
+  /** Primary and complementary peer archive node ids when proposed with --crossover (M34). */
+  parents?: [string, string];
   /** What the analysis found, which this candidate was asked to fix. */
   cause: string;
   /** What jig said it changed: a line, and a paragraph. */
@@ -329,7 +342,7 @@ const WHERE: Record<Target, string> = {
   loop: "in its loop (src/agent.ts) or its tools (src/tools/), not in its system prompt (src/prompt.ts): nine changes to the prompt were measured on these tasks, and none held up",
 };
 
-const IMPROVE = (cause: string, earlier: string, failing: string[], limit: number, target: Target) => `You are improving jig, the coding agent whose source code is in this repository (src/). On a benchmark of small programming tasks (specifications to implement, issues to fix), checked by hidden tests, with at most ${limit} steps (model calls) for each task, an analysis of jig's attempts found this:
+const IMPROVE = (cause: string, earlier: string, failing: string[], limit: number, target: Target, crossover = "") => `You are improving jig, the coding agent whose source code is in this repository (src/). On a benchmark of small programming tasks (specifications to implement, issues to fix), checked by hidden tests, with at most ${limit} steps (model calls) for each task, an analysis of jig's attempts found this:
 
 ${cause}
 
@@ -338,7 +351,14 @@ Make one change to jig that addresses it: ${WHERE[target]}. The change will be m
 - Keep the change general, so it would help with any task of this kind: don't name a particular task, function, file or test.
 - Keep it small and in the style of the code around it. In a prompt, fewer words are better: every word goes into every request.
 - Check it with \`${TESTS}\`.${failing.length ? ` Your commands run in a sandbox, where ${failing.length === 1 ? "this test fails" : `these ${failing.length} tests fail`} before any change, because ${failing.length === 1 ? "it starts" : "they start"} a sandbox of ${failing.length === 1 ? "its" : "their"} own or run ps, which it doesn't allow: ${failing.map((name) => `"${name}"`).join(", ")}. What counts is that your change adds no failures; the whole suite runs again outside the sandbox before the change is measured.` : ""}
-- Don't commit. When you are done, reply with a line starting "Summary:" that says what the change does in under ten words, then a paragraph: what you changed and why it should help.${earlier ? `\n\nEarlier candidates, and how they did:\n${earlier}` : ""}`;
+- Don't commit. When you are done, reply with a line starting "Summary:" that says what the change does in under ten words, then a paragraph: what you changed and why it should help.${crossover ? `\n\n${crossover}` : ""}${earlier ? `\n\nEarlier candidates, and how they did:\n${earlier}` : ""}`;
+
+function candidateDiffById(nodeId: string): string {
+  const found = archived().find((c) => c.branch === nodeId);
+  if (!found) return "";
+  const file = join(ARCHIVE, String(found.n), "change.diff");
+  return existsSync(file) ? readFileSync(file, "utf8") : "";
+}
 
 /**
  * The next candidate: the main checkout's jig changes a copy of itself, and the change is committed on a
@@ -352,13 +372,21 @@ async function propose(cause: string): Promise<Candidate> {
   const n = nextNumber();
   const branch = `${suite}/${n}`;
   let parentId: string | undefined;
+  let parents: [string, string] | undefined;
+  let crossoverBrief = "";
   let baseRef = "HEAD";
-  if (values["from-archive"]) {
+  if (values["from-archive"] || values.crossover) {
     const includeSteppingStones = values["stepping-stones"];
-    const picked = selectParent(buildArchiveNodes(includeSteppingStones), { seed: Number(values.seed) + n, includeSteppingStones });
+    const nodes = buildArchiveNodes(includeSteppingStones);
+    const pair = values.crossover ? selectCrossoverPair(nodes, { seed: Number(values.seed) + n, includeSteppingStones }) : undefined;
+    const picked = pair ? pair.primary : selectParent(nodes, { seed: Number(values.seed) + n, includeSteppingStones });
     if (picked) {
       parentId = picked.node.id;
       if (picked.node.ref !== "HEAD" && branchExists(picked.node.ref)) baseRef = picked.node.ref;
+    }
+    if (pair) {
+      parents = [pair.primary.node.id, pair.secondary.node.id];
+      crossoverBrief = formatCrossoverBrief(pair, candidateDiffById(pair.secondary.node.id));
     }
   }
   const base = git("rev-parse", "--short", baseRef);
@@ -371,11 +399,11 @@ async function propose(cause: string): Promise<Candidate> {
   const tree = workspace(ROOT, base);
   try {
     const failing = sandboxedFailures(tree, home);
-    console.log(`\ncandidate ${n}${parentId ? ` (parent ${parentId} @ ${base})` : ""}: ${cause}`);
+    console.log(`\ncandidate ${n}${parents ? ` (crossover ${parents[0]} x ${parents[1]} @ ${base})` : parentId ? ` (parent ${parentId} @ ${base})` : ""}: ${cause}`);
     const stats = join(logs, "stats.json");
     const args = ["--yes", "--model", model, "--max-steps", "60", "--stats", stats, "--add-dir", home, "-"];
     const limit = JSON.parse(readFileSync(join(ROOT, loadSplit().baseline), "utf8")).settings.maxSteps;
-    const transcript = await jig(args, { cwd: tree, home, stdin: IMPROVE(cause, earlier(), failing, limit, target()), timeout: 1500 });
+    const transcript = await jig(args, { cwd: tree, home, stdin: IMPROVE(cause, earlier(), failing, limit, target(), crossoverBrief), timeout: 1500 });
     writeFileSync(join(logs, "propose.log"), transcript);
     const usage = existsSync(stats) ? (JSON.parse(readFileSync(stats, "utf8")).usage as Usage) : undefined;
     const { subject, description } = replySummary(transcript);
@@ -390,6 +418,7 @@ async function propose(cause: string): Promise<Candidate> {
       branch,
       base,
       ...(parentId && { parent: parentId }),
+      ...(parents && { parents }),
       cause,
       subject,
       description,
@@ -585,6 +614,7 @@ function showArchive(): void {
   const front = paretoFront(nodes, filter);
   const scores = parentScores(nodes, filter);
   const specialists = taskSpecialists(nodes, filter);
+  const crossover = selectCrossoverPair(nodes, { deterministic: true, includeSteppingStones });
   const out = {
     suite,
     includeSteppingStones,
@@ -592,12 +622,28 @@ function showArchive(): void {
     nodes,
     parentSelection: scores.map((s) => ({ id: s.node.id, probability: Number(s.probability.toFixed(4)), inPareto: s.inPareto, specialistTasks: s.specialistTasks })),
     taskSpecialists: Object.fromEntries(specialists),
+    suggestedCrossover: crossover
+      ? {
+          primary: crossover.primary.node.id,
+          secondary: crossover.secondary.node.id,
+          complementaryTaskCount: crossover.complementaryTasks.length,
+          complementarity: Number(crossover.complementarity.toFixed(4)),
+          costSaving: Number(crossover.costSaving.toFixed(4)),
+        }
+      : null,
   };
   writeFileSync(join(EVOLVE, "pareto-archive.json"), `${JSON.stringify(out, null, 2)}\n`);
   console.log(`Pareto frontier (${front.length} of ${scores.length} eligible nodes${includeSteppingStones ? ", stepping-stones enabled on split.train" : ""}):`);
   for (const n of front) console.log(`  - ${n.id}: pass=${pct(n.passRate, 1)}, cost=$${n.costPerTask.toFixed(4)}/attempt, children=${n.children}${n.subject ? ` (${n.subject})` : ""}`);
   console.log(`\nParent selection weights (saved -> bench/${suite}/pareto-archive.json):`);
   for (const s of scores) console.log(`  - ${s.node.id}: p=${pct(s.probability, 1)}${s.inPareto ? " [Pareto]" : ""}${s.specialistTasks.length ? ` [specialist on ${s.specialistTasks.length} task(s)]` : ""}`);
+  if (crossover) {
+    console.log(
+      `\nSuggested GEPA crossover pair: ${crossover.primary.node.id} x ${crossover.secondary.node.id} ` +
+        `(+${pct(crossover.complementarity, 1)} across ${crossover.complementaryTasks.length} complementary task(s)` +
+        `${crossover.costSaving > 1e-9 ? `, cost -${pct(crossover.costSaving, 1)}` : ""})`,
+    );
+  }
 }
 
 /** The --target given, checked. */

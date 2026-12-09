@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { subagentPrompt, systemPrompt } from "../src/prompt.ts";
 import { lockedGitPaths, type Sandbox, sharedPlaces } from "../src/sandbox.ts";
 import type { Mechanism } from "../src/stats.ts";
-import { bashTool, noTestsNote, OutputFiles, runCommand } from "../src/tools/bash.ts";
+import { bashTool, exitSignalNote, noTestsNote, OutputFiles, runCommand } from "../src/tools/bash.ts";
+import { deflateRawSync } from "node:zlib";
 import { editTool } from "../src/tools/edit.ts";
 import { checkInput, MAX_OUTPUT_CHARS, parseToolList, selectTools, TOOLS, truncate, type ToolContext } from "../src/tools/index.ts";
 import { readTool } from "../src/tools/read.ts";
@@ -1283,5 +1284,101 @@ describe("truncate", () => {
     assert.ok(out.startsWith("a".repeat(25)) && out.endsWith("b".repeat(25)));
     assert.match(out, /150 characters truncated/);
     assert.equal(truncate("short", 50), "short");
+  });
+});
+
+function makeNpyFloat32(shape: number[], values: number[]): Buffer {
+  const shapeTuple = `(${shape.join(", ")}${shape.length === 1 ? "," : ""})`;
+  let header = `{'descr': '<f4', 'fortran_order': False, 'shape': ${shapeTuple}, }`;
+  const preamble = 10;
+  const pad = (16 - ((preamble + header.length + 1) % 16)) % 16;
+  header = `${header}${" ".repeat(pad)}\n`;
+  const hdrBuf = Buffer.alloc(preamble + header.length);
+  Buffer.from([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 1, 0]).copy(hdrBuf, 0);
+  hdrBuf.writeUInt16LE(header.length, 8);
+  Buffer.from(header, "latin1").copy(hdrBuf, preamble);
+  const data = Buffer.alloc(values.length * 4);
+  values.forEach((v, i) => data.writeFloatLE(v, i * 4));
+  return Buffer.concat([hdrBuf, data]);
+}
+
+function makeZip(entries: { name: string; data: Buffer; compress?: boolean }[]): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const method = entry.compress ? 8 : 0;
+    const payload = entry.compress ? deflateRawSync(entry.data) : entry.data;
+    const loc = Buffer.alloc(30 + nameBuf.length);
+    loc.writeUInt32LE(0x04034b50, 0);
+    loc.writeUInt16LE(20, 4);
+    loc.writeUInt16LE(method, 8);
+    loc.writeUInt32LE(payload.length, 18);
+    loc.writeUInt32LE(entry.data.length, 22);
+    loc.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(loc, 30);
+    locals.push(loc, payload);
+
+    const cen = Buffer.alloc(46 + nameBuf.length);
+    cen.writeUInt32LE(0x02014b50, 0);
+    cen.writeUInt16LE(20, 4);
+    cen.writeUInt16LE(20, 6);
+    cen.writeUInt16LE(method, 10);
+    cen.writeUInt32LE(payload.length, 20);
+    cen.writeUInt32LE(entry.data.length, 24);
+    cen.writeUInt16LE(nameBuf.length, 28);
+    cen.writeUInt32LE(offset, 42);
+    nameBuf.copy(cen, 46);
+    centrals.push(cen);
+    offset += loc.length + payload.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+describe("scientific data previews and OS signal diagnostics (M34)", () => {
+  it("inspects .npy and .npz files via read_file without failing as binary", async () => {
+    const npy = makeNpyFloat32([2, 3], [1.5, 2.5, Number.NaN, -4.0, 10.0, 0.0]);
+    await writeFile(join(cwd, "grid.npy"), npy);
+    const out = await read("grid.npy");
+    assert.match(out, /\[NumPy \.npy array: grid\.npy\]/);
+    assert.match(out, /shape: \(2, 3\)/);
+    assert.match(out, /dtype: <f4/);
+    assert.match(out, /min=-4\s+max=10\s+mean=2\s+NaN=1/);
+    assert.match(out, /head: \[1\.5, 2\.5, NaN, -4, 10, 0\]/);
+
+    const npz = makeZip([
+      { name: "weights.npy", data: makeNpyFloat32([4], [1, 2, 3, 4]), compress: true },
+      { name: "labels.npy", data: makeNpyFloat32([2, 2], [0, 1, 1, 0]), compress: false },
+    ]);
+    await writeFile(join(cwd, "bundle.npz"), npz);
+    const npzOut = await read("bundle.npz");
+    assert.match(npzOut, /\[NumPy \.npz archive: bundle\.npz\] \(2 members/);
+    assert.match(npzOut, /weights\.npy: shape=\(4,\), dtype=<f4/);
+    assert.match(npzOut, /labels\.npy: shape=\(2, 2\), dtype=<f4/);
+  });
+
+  it("appends a compact schema footer for paginated .csv files without altering line numbers", async () => {
+    const rows = ["sample_id,temp_k,pressure_pa", ...Array.from({ length: 25 }, (_, i) => `s${i},${300 + i},${101325 + i * 10}`)];
+    await writeFile(join(cwd, "telemetry.csv"), `${rows.join("\n")}\n`);
+    const out = await read("telemetry.csv", { limit: 5 });
+    assert.match(out, /^\s*1\tsample_id,temp_k,pressure_pa\n/);
+    assert.match(out, /Table summary: 3 columns \[sample_id, temp_k:num, pressure_pa:num\], 25 data rows/);
+  });
+
+  it("diagnoses SIGKILL/OOM (137), SIGSEGV (139), and timeout (124) while keeping Exit code last", async () => {
+    assert.match(exitSignalNote(137, null)!, /OOM/);
+    assert.match(exitSignalNote(null, "SIGSEGV")!, /SIGSEGV/);
+    assert.match(exitSignalNote(124, null)!, /code 124/);
+    assert.equal(exitSignalNote(137, "SIGKILL", "it timed out after 5s"), undefined);
+    const res = await runCommand("exit 137", cwd, 5);
+    assert.match(res, /OOM[\s\S]*\nExit code: 137$/);
   });
 });

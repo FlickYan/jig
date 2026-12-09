@@ -2,6 +2,7 @@
 // records the version of the file the model saw (FileVersions), which write_file checks before overwriting.
 
 import { open } from "node:fs/promises";
+import { inspectBinaryDataFile, tabularSummaryNote } from "./data-preview.ts";
 import type { Tool } from "./index.ts";
 import { assertFile, assertVisible, decodeUTF8, isUTF16, resolveInRoot, utf16Error } from "./util.ts";
 
@@ -39,6 +40,8 @@ export const readTool: Tool = {
     const file = resolveInRoot(cwd, path, dirs);
     await assertVisible(file, path, hidden, [cwd, ...dirs]);
     const info = await assertFile(file, path); // taken before reading, so a change during the read shows up later
+    const binaryPreview = await inspectBinaryDataFile(file, path, info.size);
+    if (binaryPreview !== undefined) return binaryPreview;
     const first = Math.max(offset, 1);
     const page = await readPage(file, path, first, Math.max(limit, 1));
     if (page.lines === 0) {
@@ -53,6 +56,10 @@ export const readTool: Tool = {
         ? page.lines
         : `at least ${page.lines} (the file is ${Math.round(info.size / 1e6)} MB, too big to count to the end)`;
       out += `\n(Showed lines ${first}-${page.last} of ${of}. Use offset=${page.last + 1} to continue.)`;
+      if (first === 1) {
+        const tableNote = tabularSummaryNote(path, page.text, page.lines, page.counted);
+        if (tableNote) out += `\n${tableNote}`;
+      }
     }
     if (page.invalid) {
       out +=

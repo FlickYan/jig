@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { DEFAULT_INHERITED_ENV_VARS, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type Anthropic from "@anthropic-ai/sdk";
 import { context } from "./context.ts";
 import type { McpServerConfig } from "./settings.ts";
@@ -23,10 +24,10 @@ export interface McpServers {
 }
 
 /**
- * Starts the configured MCP servers (as child processes speaking JSON-RPC over stdio, with the official
- * SDK) and turns their tools into jig tools named mcp__<server>__<tool>, as Claude Code names them. A
- * server that fails to start is reported and skipped. Servers run outside the sandbox: they are programs
- * the user chose to run.
+ * Starts or connects to the configured MCP servers (child processes speaking JSON-RPC over stdio, or
+ * remote/local Streamable HTTP endpoints, with the official SDK) and turns their tools into jig tools named
+ * mcp__<server>__<tool>, as Claude Code names them. A server that fails to connect is reported and skipped.
+ * Stdio servers run outside the sandbox: they are programs the user chose to run.
  */
 export async function connectMcpServers(servers: Record<string, McpServerConfig>, cwd: string): Promise<McpServers> {
   const connections = Object.entries(servers).map(([name, config]) => connection(name, config, cwd));
@@ -84,8 +85,8 @@ function named(found: Found[]) {
 type Connection = ReturnType<typeof connection>;
 
 /**
- * One server. If it stops, the next call starts it again: servers crash, and Ctrl+C in the terminal
- * reaches them too, since they are in jig's process group.
+ * One server. If it stops, the next call reconnects: stdio servers can crash (and Ctrl+C in the terminal
+ * reaches them too, since they are in jig's process group), and Streamable HTTP servers can restart.
  */
 function connection(name: string, config: McpServerConfig, cwd: string) {
   let current: Client | undefined;
@@ -94,18 +95,36 @@ function connection(name: string, config: McpServerConfig, cwd: string) {
     async client(): Promise<Client> {
       if (current?.transport) return current; // the SDK drops the transport when the server exits
       current = new Client({ name: "jig", version: VERSION });
-      const transport = new StdioClientTransport({
-        command: config.command,
-        args: config.args,
-        env: { ...inherited(), ...config.env },
-        cwd,
-        stderr: "ignore",
-      });
+      const transport =
+        "url" in config
+          ? new StreamableHTTPClientTransport(new URL(config.url), {
+              requestInit: config.headers ? { headers: expandHeaders(config.headers) } : undefined,
+            })
+          : new StdioClientTransport({
+              command: config.command,
+              args: config.args,
+              env: { ...inherited(), ...config.env },
+              cwd,
+              stderr: "ignore",
+            });
       await current.connect(transport, { timeout: CONNECT_TIMEOUT });
       return current;
     },
     close: async () => void (await current?.close().catch(() => {})),
   };
+}
+
+/**
+ * Expands `${ENV_VAR}` references inside HTTP MCP headers from the task's environment (context.ts) or
+ * process.env, so tokens can live in env vars rather than committed settings files.
+ */
+export function expandHeaders(headers: Record<string, string>): Record<string, string> {
+  const source = context().env ?? process.env;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    out[key] = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name: string) => source[name] ?? "");
+  }
+  return out;
 }
 
 /**

@@ -33,12 +33,17 @@ export function hookMatcher(matcher?: string): RegExp {
   return !matcher || matcher === "*" ? /^/ : new RegExp(`^(?:${matcher})$`);
 }
 
-/** An MCP server, started as a program that speaks MCP over stdio. */
-export interface McpServerConfig {
-  command: string;
-  args?: string[];
-  env?: Record<string, string>;
-}
+/** An MCP server, started as a program over stdio or reached over Streamable HTTP. */
+export type McpServerConfig =
+  | {
+      command: string;
+      args?: string[];
+      env?: Record<string, string>;
+    }
+  | {
+      url: string;
+      headers?: Record<string, string>;
+    };
 
 /** What a settings file sets. The user's and a trusted project's are merged (mergeSettings). */
 export interface Settings {
@@ -108,7 +113,13 @@ export function needsTrust(settings: Settings): string[] {
   const asks: string[] = [];
   for (const hook of settings.hooks) asks.push(`run a ${hook.event} hook: ${hook.command}`);
   for (const [name, server] of Object.entries(settings.mcpServers)) {
-    asks.push(`start the MCP server "${name}": ${[server.command, ...(server.args ?? [])].join(" ")}`);
+    if ("url" in server) {
+      const headerNames = Object.keys(server.headers ?? {});
+      const via = headerNames.length ? ` (headers: ${headerNames.join(", ")})` : "";
+      asks.push(`connect to the MCP server "${name}": ${server.url}${via}`);
+    } else {
+      asks.push(`start the MCP server "${name}": ${[server.command, ...(server.args ?? [])].join(" ")}`);
+    }
   }
   if (settings.allow.length) asks.push(`run these commands without asking: ${settings.allow.join(", ")}`);
   if (settings.sandbox === false) asks.push("run commands outside the sandbox");
@@ -204,7 +215,36 @@ function parse(text: string, file: string, warnings: string[]): Settings {
   }
   const servers = (data.mcpServers ?? {}) as Record<string, Record<string, unknown>>;
   for (const [name, server] of Object.entries(servers)) {
-    if (typeof server?.command !== "string") fail(`MCP server "${name}" needs a "command"`);
+    const hasCommand = typeof server?.command === "string";
+    const hasUrl = typeof server?.url === "string";
+    if (hasCommand && hasUrl) fail(`MCP server "${name}" cannot set both "command" and "url"`);
+    if (!hasCommand && !hasUrl) fail(`MCP server "${name}" needs a "command" or "url"`);
+    if (hasUrl) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(server.url as string);
+      } catch {
+        fail(`MCP server "${name}": "url" must be a valid http(s) URL`);
+      }
+      if (parsedUrl!.protocol !== "http:" && parsedUrl!.protocol !== "https:") {
+        fail(`MCP server "${name}": "url" must use http: or https:`);
+      }
+      if (server.headers !== undefined) {
+        if (
+          !server.headers ||
+          typeof server.headers !== "object" ||
+          Array.isArray(server.headers) ||
+          Object.values(server.headers as Record<string, unknown>).some((v) => typeof v !== "string")
+        ) {
+          fail(`MCP server "${name}": "headers" must be an object of string values`);
+        }
+      }
+      settings.mcpServers[name] = {
+        url: server.url as string,
+        headers: server.headers as Record<string, string> | undefined,
+      };
+      continue;
+    }
     if (server.args !== undefined && !(Array.isArray(server.args) && server.args.every((arg) => typeof arg === "string"))) {
       fail(`MCP server "${name}": "args" must be a list of strings`);
     }

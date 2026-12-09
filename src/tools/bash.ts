@@ -215,6 +215,27 @@ async function recordViewedFiles(command: string, cwd: string, versions: FileVer
 }
 
 /**
+ * Diagnostic note for fatal OS signals / silent container OOM kills (M34). Never emits when jig itself
+ * killed the command (timeout or user interrupt), and keeps `Exit code: N` as the final line.
+ */
+export function exitSignalNote(code: number | null, killSignal: NodeJS.Signals | null, killedBecause = ""): string | undefined {
+  if (killedBecause) return undefined;
+  if (code === 137 || killSignal === "SIGKILL") {
+    return "(Note from jig: killed by SIGKILL (exit 137) — often a container out-of-memory (OOM) kill; reduce memory footprint, batch/grid size, or stream data.)";
+  }
+  if (code === 139 || killSignal === "SIGSEGV") {
+    return "(Note from jig: crashed with SIGSEGV (exit 139) — segmentation fault in native code or a C/C++ extension.)";
+  }
+  if (code === 134 || killSignal === "SIGABRT") {
+    return "(Note from jig: aborted with SIGABRT (exit 134) — assertion failure or heap corruption in native code.)";
+  }
+  if (code === 124) {
+    return "(Note from jig: exited with code 124 — an inner timeout command expired before completion.)";
+  }
+  return undefined;
+}
+
+/**
  * Why a task's signal stopped something, for its result: the words the task was stopped with (the CLI's, at
  * --time-limit), or else `byUser`, since Ctrl+C gives none.
  */
@@ -333,7 +354,8 @@ function runOnce(
       lingering = setTimeout(() => {
         // Keep reading what the job prints, so it never blocks on a full pipe, without keeping jig alive.
         for (const stream of [child.stdout, child.stderr]) (stream as Partial<Socket>).unref?.();
-        finish(status(code, killSignal), STILL_RUNNING);
+        const sigNote = exitSignalNote(code, killSignal, killedBecause);
+        finish(status(code, killSignal), [STILL_RUNNING, sigNote].filter(Boolean).join("\n"));
       }, LINGER_MS);
     });
     child.on("close", (code, killSignal) => {
@@ -343,7 +365,7 @@ function runOnce(
         resolve(undefined);
         return;
       }
-      finish(status(code, killSignal));
+      finish(status(code, killSignal), exitSignalNote(code, killSignal, killedBecause) ?? "");
     });
   });
 }

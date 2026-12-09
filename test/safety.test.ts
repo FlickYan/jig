@@ -2525,6 +2525,19 @@ describe("settings", () => {
     assert.equal(readSettings(dir).project?.settings.hooks[0].matcher, "*", "* is every tool, as in Claude Code");
     await writeFile(join(dir, ".jig", "settings.json"), JSON.stringify({ mcpServers: { db: { args: [] } } }));
     assert.throws(() => readSettings(dir), /MCP server "db" needs a "command"/);
+    await writeFile(join(dir, ".jig", "settings.json"), JSON.stringify({ mcpServers: { bad: { url: "ftp://example.com/mcp" } } }));
+    assert.throws(() => readSettings(dir), /"url" must use http: or https:/);
+    await writeFile(join(dir, ".jig", "settings.json"), JSON.stringify({ mcpServers: { both: { command: "node", url: "http://127.0.0.1:8000/mcp" } } }));
+    assert.throws(() => readSettings(dir), /cannot set both "command" and "url"/);
+    await writeFile(
+      join(dir, ".jig", "settings.json"),
+      JSON.stringify({ mcpServers: { mem: { url: "http://127.0.0.1:8000/mcp", headers: { Authorization: "Bearer super-secret-val" } } } }),
+    );
+    const parsed = readSettings(dir).project!.settings;
+    const prompts = needsTrust(parsed);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /connect to the MCP server "mem": http:\/\/127\.0\.0\.1:8000\/mcp \(headers: Authorization\)/);
+    assert.doesNotMatch(prompts[0], /super-secret-val/, "trust summary must never expose header values");
   });
 
   it("refuses a project's settings file that isn't a regular file, rather than waiting on it", async () => {

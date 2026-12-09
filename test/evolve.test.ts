@@ -6,7 +6,17 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { failingTests, readAttemptLog, replySummary, taskWords } from "../bench/evolve-analysis.ts";
 import { changedFiles, commitPatch, patchOf, workspace } from "../bench/evolve-workspace.ts";
-import { type ArchiveNode, dominates, paretoFront, parentScores, selectParent, summarizeAttempts, taskSpecialists } from "../bench/evolve-archive.ts";
+import {
+  type ArchiveNode,
+  dominates,
+  formatCrossoverBrief,
+  paretoFront,
+  parentScores,
+  selectCrossoverPair,
+  selectParent,
+  summarizeAttempts,
+  taskSpecialists,
+} from "../bench/evolve-archive.ts";
 import { type Attempt, compare, forbiddenFiles, judgeHeldOut, judgeTrain, leakedWords, passRates, simulateReferee, split } from "../bench/evolve-referee.ts";
 import { attemptsOf, nextStart, noVerdict, refusedByApi, runOrder, skipList, terminalBenchVerdict } from "../bench/evolve-terminal-bench.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
@@ -425,5 +435,25 @@ describe("DGM/GEPA open-ended Pareto archive", () => {
       !parentScores(withBroken, { includeSteppingStones: true }).some((s) => s.node.id === "evolve2/5"),
       "unscored broken candidates stay excluded even in stepping-stone mode",
     );
+  });
+
+  it("pairs complementary parents for GEPA multi-parent crossover without leaking task names (M34)", () => {
+    const pair = selectCrossoverPair(nodes, { deterministic: true })!;
+    assert.ok(pair, "finds a complementary pair from Pareto archive");
+    assert.equal(pair.primary.node.id, "evolve2/1");
+    assert.equal(pair.secondary.node.id, "evolve2/2", "picks the cheaper t3 specialist over dominated peers");
+    assert.deepEqual(pair.complementaryTasks, ["t3"]);
+    assert.ok(Math.abs(pair.complementarity - 0.6) < 1e-9);
+    assert.ok(Math.abs(pair.costSaving - 0.6) < 1e-9);
+
+    const brief = formatCrossoverBrief(pair, "diff --git a/src/agent.ts b/src/agent.ts\n+const ok = true;");
+    assert.match(brief, /Primary branch: evolve2\/1/);
+    assert.match(brief, /Complementary peer: evolve2\/2/);
+    assert.match(brief, /outperforms primary on 1 task\(s\)/);
+    assert.doesNotMatch(brief, /\bt3\b/, "must never inject raw task ids into candidate prompt");
+    assert.match(brief, /```diff/);
+
+    // No crossover when only one eligible node exists
+    assert.equal(selectCrossoverPair([nodes[0]]), undefined);
   });
 });

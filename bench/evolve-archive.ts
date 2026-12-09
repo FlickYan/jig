@@ -34,6 +34,17 @@ export interface ParentScore {
   specialistTasks: string[];
 }
 
+export interface CrossoverPair {
+  primary: ParentScore;
+  secondary: ParentScore;
+  /** Tasks where secondary outperforms primary (`rate_B - rate_A > EPS`). */
+  complementaryTasks: string[];
+  /** Sum of positive per-task pass-rate gains `sum_t max(0, rate_B(t) - rate_A(t))`. */
+  complementarity: number;
+  /** Relative cost reduction when secondary is cheaper than primary (`>= 0`). */
+  costSaving: number;
+}
+
 const EPS = 1e-9;
 
 /** Returns true when `a` dominates `b` on (maximize passRate, minimize costPerTask). */
@@ -138,6 +149,80 @@ export function selectParent(
     if (draw <= cumulative) return entry;
   }
   return scored.at(-1);
+}
+
+/**
+ * GEPA-style complementary parent pair selection (M34): picks a primary parent via `selectParent`, then
+ * chooses a distinct secondary parent maximizing disjoint per-task gains (`sum max(0, rate_B - rate_A)`)
+ * plus relative cost savings, weighted by novelty and Pareto membership. Returns undefined when fewer
+ * than two eligible nodes exist or no peer improves on primary on any task or cost.
+ */
+export function selectCrossoverPair(
+  nodes: ArchiveNode[],
+  {
+    seed = 1,
+    deterministic = false,
+    steepness = 8,
+    includeSteppingStones = false,
+  }: { seed?: number; deterministic?: boolean; steepness?: number; includeSteppingStones?: boolean } = {},
+): CrossoverPair | undefined {
+  const scored = parentScores(nodes, { steepness, includeSteppingStones });
+  if (scored.length < 2) return undefined;
+  const primary = selectParent(nodes, { seed, deterministic, steepness, includeSteppingStones });
+  if (!primary) return undefined;
+
+  let best: { pair: CrossoverPair; score: number } | undefined;
+  for (const other of scored) {
+    if (other.node.id === primary.node.id) continue;
+    const tasks = new Set([...Object.keys(primary.node.taskRates), ...Object.keys(other.node.taskRates)]);
+    const complementaryTasks: string[] = [];
+    let complementarity = 0;
+    for (const task of [...tasks].sort()) {
+      const gain = (other.node.taskRates[task] ?? 0) - (primary.node.taskRates[task] ?? 0);
+      if (gain > EPS) {
+        complementaryTasks.push(task);
+        complementarity += gain;
+      }
+    }
+    const costSaving =
+      primary.node.costPerTask > EPS && other.node.costPerTask < primary.node.costPerTask - EPS
+        ? (primary.node.costPerTask - other.node.costPerTask) / primary.node.costPerTask
+        : 0;
+    const signal = complementarity + 0.5 * costSaving;
+    if (signal <= EPS) continue;
+    const novelty = 1 / (1 + Math.max(0, other.node.children));
+    const score = signal * novelty * (other.inPareto ? 1.25 : 1.0);
+    if (!best || score > best.score + EPS || (Math.abs(score - best.score) <= EPS && other.node.id.localeCompare(best.pair.secondary.node.id) < 0)) {
+      best = {
+        pair: { primary, secondary: other, complementaryTasks, complementarity, costSaving },
+        score,
+      };
+    }
+  }
+  return best?.pair;
+}
+
+/**
+ * Formats a concise, task-name-free crossover brief for the proposal prompt: describes why the secondary
+ * parent complements the primary (count of improved tasks and cost delta, never leaking raw task names)
+ * and includes its truncated diff as inspiration to combine with the primary branch.
+ */
+export function formatCrossoverBrief(pair: CrossoverPair, secondaryDiff = "", maxDiffChars = 6000): string {
+  const { primary, secondary, complementaryTasks, complementarity, costSaving } = pair;
+  const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+  const lines = [
+    `Crossover context (GEPA multi-parent synthesis):`,
+    `- Primary branch: ${primary.node.id} (pass ${pct(primary.node.passRate)}, cost $${primary.node.costPerTask.toFixed(4)}/attempt${primary.node.subject ? `; ${primary.node.subject}` : ""}).`,
+    `- Complementary peer: ${secondary.node.id} (pass ${pct(secondary.node.passRate)}, cost $${secondary.node.costPerTask.toFixed(4)}/attempt${secondary.node.subject ? `; ${secondary.node.subject}` : ""}).`,
+    `- Complementarity: peer outperforms primary on ${complementaryTasks.length} task(s) (sum gain +${pct(complementarity)})${costSaving > EPS ? ` and reduces cost by ${pct(costSaving)}` : ""}.`,
+    `- Synthesize the general mechanism from the peer that strengthens the primary branch without regressing primary's strengths.`,
+  ];
+  const trimmed = secondaryDiff.trim();
+  if (trimmed) {
+    const shown = trimmed.length > maxDiffChars ? `${trimmed.slice(0, maxDiffChars)}\n... (diff truncated)` : trimmed;
+    lines.push(`\nComplementary peer's diff:\n\`\`\`diff\n${shown}\n\`\`\``);
+  }
+  return lines.join("\n");
 }
 
 /** Helper: summarize an attempt list into { passRate, costPerTask, taskRates }. */
