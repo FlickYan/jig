@@ -689,6 +689,25 @@ describe("subagents", () => {
     assert.equal(answer, "SUMMARY: so far, so good.\n\n(The subagent stopped early: max_steps.)");
     assert.deepEqual(seen.at(-1), [{ role: "user", content: [{ type: "text", text: "Look around." }, { type: "text", text: "You have run out of steps. Don't call any more tools: reply now with what you found so far, and what you didn't get to." }] }]);
   });
+
+  it("stops cleanly on shared maxCost without making an extra summarize call (M36)", async () => {
+    const seen: MessageParam[][] = [];
+    let spent = 0;
+    const callModel: CallModel = async (messages) => {
+      seen.push(messages);
+      spent += 0.05;
+      return reply([toolUse(`c${seen.length}`, "glob", { pattern: "*.ts" })]);
+    };
+    const tool = subagentTool({ ...setup(callModel, 5), maxCost: { limit: 0.05, spent: () => spent } });
+    const answer = await tool.run({ description: "scan", prompt: "List ts files." }, context());
+    assert.match(answer, /\(The subagent stopped early: cost_limit\.\)$/);
+    assert.equal(seen.length, 1, "no second step or summarize call after hitting cost_limit");
+
+    // When budget is already exhausted before launching, does not invoke the model at all.
+    const answer2 = await tool.run({ description: "scan again", prompt: "List more." }, context());
+    assert.equal(answer2, "(The subagent stopped early: cost_limit.)");
+    assert.equal(seen.length, 1);
+  });
 });
 
 describe("parallel tool calls", () => {

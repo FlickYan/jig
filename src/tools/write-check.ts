@@ -66,6 +66,8 @@ const CHECKS: Record<string, Check> = {
   ".cjs": NODE,
   ".sh": command("bash -n", "bash", (file) => `bash -n ${file}`, /syntax error/),
   ".json": { name: "JSON.parse", names: /./, run: async (_file, _path, text) => jsonError(text) },
+  ".jsonl": { name: "JSONL line-by-line JSON.parse", names: /./, run: async (_file, _path, text) => jsonlError(text) },
+  ".ndjson": { name: "JSONL line-by-line JSON.parse", names: /./, run: async (_file, _path, text) => jsonlError(text) },
 };
 
 /**
@@ -180,6 +182,20 @@ function jsonError(text: string): string | undefined {
   } catch (err) {
     return (err as Error).message;
   }
+}
+
+function jsonlError(text: string): string | undefined {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    try {
+      JSON.parse(trimmed);
+    } catch (err) {
+      return `line ${i + 1}: ${(err as Error).message}`;
+    }
+  }
+  return undefined;
 }
 
 /** write_file must leave a file at most this share of its lines for its placeholders to be reported. */

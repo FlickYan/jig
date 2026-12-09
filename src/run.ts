@@ -347,7 +347,7 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
   }
   // Only now, with the handlers above in place: a reader that sees the start may stop jig at once, and a signal
   // jig has no handler for yet ends it at once, with no end written.
-  events?.start({ task: taskText, cwd, model, version: VERSION, limits: { maxSteps, timeLimit: timeLimit ?? null } });
+  events?.start({ task: taskText, cwd, model, version: VERSION, limits: { maxSteps, timeLimit: timeLimit ?? null, ...(maxCostUsd !== undefined && { maxCost: maxCostUsd }) } });
   const withEvents = (base: AgentUI): AgentUI => events?.ui(base) ?? base;
   const dirs = values["add-dir"].map((dir) => resolve(dir));
   for (const dir of dirs) if (!existsSync(dir)) throw new Error(`--add-dir: ${dir} doesn't exist`);
@@ -496,6 +496,7 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
     sandbox,
     hooks,
     count,
+    ...(maxCostUsd !== undefined && { maxCost: { limit: maxCostUsd, spent: () => taskCostUsd } }),
     // Their tool calls write no events, but stop at a listener's error from their model's calls.
     ui: events ? (label) => events.checked(ui.subagentUI(label)) : ui.subagentUI,
   };

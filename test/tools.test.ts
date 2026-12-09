@@ -1373,6 +1373,27 @@ describe("scientific data previews and OS signal diagnostics (M34)", () => {
     assert.match(out, /Table summary: 3 columns \[sample_id, temp_k:num, pressure_pa:num\], 25 data rows/);
   });
 
+  it("appends a JSONL schema footer for paginated .jsonl files and validates JSONL syntax under --check-writes (M36)", async () => {
+    const records = Array.from({ length: 12 }, (_, i) => JSON.stringify({ id: i + 1, prompt: `task ${i}`, passed: i % 2 === 0, tags: ["a"] }));
+    records.push("{bad json");
+    await writeFile(join(cwd, "evals.jsonl"), `${records.join("\n")}\n`);
+    const out = await read("evals.jsonl", { limit: 5 });
+    assert.match(out, /^\s*1\t\{"id":1,/);
+    assert.match(out, /JSONL summary: 13 lines, 4 keys \[id:number, prompt, passed:boolean, tags:array\]/);
+
+    const checked = await writeTool.run(
+      { path: "dataset.jsonl", content: '{"id":1}\n{"id":2, broken}\n{"id":3}\n' },
+      { ...ctx, checkWrites: true },
+    );
+    assert.match(checked, /JSONL line-by-line JSON\.parse[\s\S]*line 2:/);
+
+    const fixed = await writeTool.run(
+      { path: "dataset.jsonl", content: '{"id":1}\n{"id":2}\n{"id":3}\n' },
+      { ...ctx, checkWrites: true },
+    );
+    assert.doesNotMatch(fixed, /syntax check.*failed/i);
+  });
+
   it("diagnoses SIGKILL/OOM (137), SIGSEGV (139), and timeout (124) while keeping Exit code last", async () => {
     assert.match(exitSignalNote(137, null)!, /OOM/);
     assert.match(exitSignalNote(null, "SIGSEGV")!, /SIGSEGV/);

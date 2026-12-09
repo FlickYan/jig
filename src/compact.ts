@@ -48,17 +48,39 @@ export interface MaskOptions {
   minChars?: number;
   /** Characters kept at both the start and end of each masked tool result (default: 200). */
   keepEnds?: number;
+  /** Keep failed tool outputs (is_error: true) intact unless 3x larger than minChars, keeping a longer tail (default: true). */
+  preserveErrors?: boolean;
+}
+
+/** Short label for a tool_use block ("read_file: src/app.ts", "bash: npm test") to embed in masked stubs. */
+function toolUseLabel(name: string, input: unknown): string {
+  if (!input || typeof input !== "object") return name;
+  const obj = input as Record<string, unknown>;
+  const detail =
+    typeof obj.path === "string"
+      ? obj.path
+      : typeof obj.command === "string"
+        ? obj.command.replace(/\s+/g, " ").trim()
+        : typeof obj.pattern === "string"
+          ? obj.pattern
+          : typeof obj.description === "string"
+            ? obj.description
+            : undefined;
+  if (!detail) return name;
+  const clipped = detail.length > 60 ? `${detail.slice(0, 60)}…` : detail;
+  return `${name}: ${clipped}`;
 }
 
 /**
  * Stage-1 zero-LLM compaction (observation masking): replaces bulky older tool_result outputs with
- * head/tail stubs while keeping all assistant reasoning, tool calls, user prompts, and the most recent
- * turns verbatim. Thinking blocks after the first masked message are stripped so provider signature
- * verification stays valid. Returns undefined when no older tool outputs qualify for masking.
+ * tool-labeled head/tail stubs while keeping all assistant reasoning, tool calls, user prompts, error
+ * diagnostics (when preserveErrors is true), and the most recent turns verbatim. Thinking blocks after
+ * the first masked message are stripped so provider signature verification stays valid. Returns undefined
+ * when no older tool outputs qualify for masking.
  */
 export function maskObservations(
   conversation: Conversation,
-  { keepRecent = 4, minChars = 1200, keepEnds = 200 }: MaskOptions = {},
+  { keepRecent = 4, minChars = 1200, keepEnds = 200, preserveErrors = true }: MaskOptions = {},
 ): { before: number; after: number; masked: number } | undefined {
   const cutoff = Math.max(0, conversation.messages.length - keepRecent);
   if (cutoff === 0) return undefined;
@@ -66,20 +88,39 @@ export function maskObservations(
   let masked = 0;
   let firstMasked = -1;
 
+  // Map tool_use_id -> human-readable tool + target label so masked stubs remind the model what ran.
+  const toolLabels = new Map<string, string>();
+  for (let i = 0; i < cutoff; i++) {
+    const message = conversation.messages[i];
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        toolLabels.set(block.id, toolUseLabel(block.name, block.input));
+      }
+    }
+  }
+
   const updated = conversation.messages.map((message, index): MessageParam => {
     if (index < cutoff && Array.isArray(message.content)) {
       let changed = false;
       const content = message.content.map((block) => {
-        if (block.type !== "tool_result" || typeof block.content !== "string" || block.content.length <= minChars) return block;
+        if (block.type !== "tool_result" || typeof block.content !== "string") return block;
+        const isErr = block.is_error === true;
+        const threshold = preserveErrors && isErr ? minChars * 3 : minChars;
+        if (block.content.length <= threshold) return block;
         const output = block.content;
-        const omitted = output.length - 2 * keepEnds;
+        const headKeep = keepEnds;
+        const tailKeep = preserveErrors && isErr ? Math.max(keepEnds, 400) : keepEnds;
+        const omitted = output.length - headKeep - tailKeep;
         if (omitted <= 0) return block;
         masked++;
         changed = true;
         if (firstMasked === -1) firstMasked = index;
+        const label = typeof block.tool_use_id === "string" ? toolLabels.get(block.tool_use_id) : undefined;
+        const meta = label ? `${label}; ${omitted} chars omitted to save context` : `${omitted} chars omitted to save context`;
         return {
           ...block,
-          content: `${output.slice(0, keepEnds)}\n[… earlier tool output masked (${omitted} chars omitted to save context) …]\n${output.slice(-keepEnds)}`,
+          content: `${output.slice(0, headKeep)}\n[… earlier tool output masked (${meta}) …]\n${output.slice(-tailKeep)}`,
         };
       });
       if (changed) return { ...message, content };

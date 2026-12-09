@@ -285,11 +285,14 @@ export async function inspectBinaryDataFile(file: string, displayPath: string, f
 }
 
 /**
- * Compact schema footer for paginated .csv / .tsv tables: extracts header column names and basic
- * numeric/non-empty signal from the page already read, without altering numbered lines.
+ * Compact schema footer for paginated .csv / .tsv tables and .jsonl / .ndjson record streams: extracts
+ * column/key names and basic type signals from the page already read, without altering numbered lines.
  */
 export function tabularSummaryNote(displayPath: string, pageText: string, totalLines: number, counted: boolean): string | undefined {
   const ext = extname(displayPath).toLowerCase();
+  if (ext === ".jsonl" || ext === ".ndjson") {
+    return jsonlSummaryNote(pageText, totalLines, counted);
+  }
   if (ext !== ".csv" && ext !== ".tsv") return undefined;
   const sep = ext === ".tsv" ? "\t" : ",";
   const lines = pageText
@@ -308,6 +311,43 @@ export function tabularSummaryNote(displayPath: string, pageText: string, totalL
   const more = header.length > 12 ? `, +${header.length - 12} more` : "";
   const rowCount = counted ? `${Math.max(0, totalLines - 1)} data rows` : `at least ${Math.max(0, totalLines - 1)} rows`;
   return `(Table summary: ${header.length} columns [${cols.join(", ")}${more}], ${rowCount}. Use python/bash for full aggregations.)`;
+}
+
+function jsonlSummaryNote(pageText: string, totalLines: number, counted: boolean): string | undefined {
+  const lines = pageText
+    .split("\n")
+    .map((line) => line.replace(/^\s*\d+\t/, "").trim())
+    .filter(Boolean)
+    .slice(0, 30);
+  if (lines.length === 0) return undefined;
+  const keyTypes = new Map<string, Set<string>>();
+  let objects = 0;
+  let malformed = 0;
+  for (const line of lines) {
+    if (line.endsWith("… [line truncated]")) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        objects++;
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          const types = keyTypes.get(k) ?? new Set<string>();
+          types.add(v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+          keyTypes.set(k, types);
+        }
+      }
+    } catch {
+      malformed++;
+    }
+  }
+  if (objects === 0 && malformed === 0) return undefined;
+  const keys = [...keyTypes.entries()].slice(0, 12).map(([k, types]) => {
+    const nonNull = [...types].filter((t) => t !== "null");
+    return nonNull.length === 1 && nonNull[0] !== "string" ? `${k}:${nonNull[0]}` : k;
+  });
+  const more = keyTypes.size > 12 ? `, +${keyTypes.size - 12} more` : "";
+  const recCount = counted ? `${totalLines} lines` : `at least ${totalLines} lines`;
+  const bad = malformed > 0 ? `, ${malformed} malformed in sample` : "";
+  return `(JSONL summary: ${recCount}, ${keyTypes.size} keys [${keys.join(", ")}${more}]${bad}. Use python/bash for full aggregations.)`;
 }
 
 function splitDelimited(line: string, sep: string): string[] {

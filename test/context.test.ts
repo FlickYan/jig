@@ -768,12 +768,38 @@ describe("two-stage compaction (observation masking + verification checklist)", 
     const masked = maskObservations(conversation, { keepRecent: 4, minChars: 1200, keepEnds: 100 });
     assert.ok(masked && masked.masked === 1 && masked.after < before * 0.7, JSON.stringify(masked));
     const oldResult = (conversation.messages[2].content as Array<{ content: string }>)[0].content;
-    assert.match(oldResult, /^HEADER_LINE[\s\S]*earlier tool output masked[\s\S]*TAIL_LINE$/);
+    assert.match(oldResult, /^HEADER_LINE[\s\S]*earlier tool output masked \(bash: cat old\.log;[\s\S]*TAIL_LINE$/);
     const assistantAfter = conversation.messages[3].content as Array<{ type: string }>;
     assert.ok(assistantAfter.every((b) => b.type !== "thinking"), "thinking block after masked output is stripped");
     assert.ok(assistantAfter.some((b) => b.type === "tool_use"), "tool_use block is preserved");
     const recentResult = (conversation.messages[4].content as Array<{ content: string }>)[0].content;
     assert.equal(recentResult, recent, "trailing recent messages stay verbatim");
+  });
+
+  it("preserves error tool outputs under 3x minChars and keeps a longer traceback tail for huge errors (M36)", () => {
+    const mediumErr = `Traceback (most recent call last):\n${"e".repeat(1600)}\nValueError: bad config`;
+    const hugeErr = `Traceback:\n${"x".repeat(4200)}\n${"y".repeat(360)}AssertionError: expected 42`;
+    const conversation = new Conversation(undefined, [
+      { role: "user", content: "run tests" },
+      { role: "assistant", content: [toolUse("e1", "bash", { command: "pytest -q" }), toolUse("e2", "bash", { command: "pytest -vv" })] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "e1", content: mediumErr, is_error: true },
+          { type: "tool_result", tool_use_id: "e2", content: hugeErr, is_error: true },
+        ],
+      },
+      { role: "assistant", content: [text("Investigating.")] },
+      { role: "user", content: "fix it" },
+      { role: "assistant", content: [text("On it.")] },
+      { role: "user", content: "status?" },
+    ]);
+    const masked = maskObservations(conversation, { keepRecent: 4, minChars: 1200, keepEnds: 100 });
+    assert.ok(masked && masked.masked === 1, "only the >3x error is masked");
+    const [r1, r2] = conversation.messages[2].content as Array<{ content: string }>;
+    assert.equal(r1.content, mediumErr, "medium error traceback stays verbatim");
+    assert.match(r2.content, /earlier tool output masked \(bash: pytest -vv;/);
+    assert.match(r2.content, /AssertionError: expected 42$/);
   });
 
   it("avoids LLM summarization when stage-1 observation masking brings tokens under budget, and falls back with a verification checklist otherwise", async () => {

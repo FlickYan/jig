@@ -48,7 +48,7 @@ export interface Start {
   cwd: string;
   model: string;
   version: string;
-  limits: { maxSteps: number; timeLimit: number | null };
+  limits: { maxSteps: number; timeLimit: number | null; maxCost?: number };
 }
 
 /**

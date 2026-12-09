@@ -38,14 +38,19 @@ export function subagentTool(setup: SubagentSetup): Tool {
 
     async run(input, { signal, usage }) {
       const { description, prompt } = input as { description: string; prompt: string };
+      if (setup.maxCost && setup.maxCost.spent() >= setup.maxCost.limit) {
+        setup.count?.("costLimit");
+        return "(The subagent stopped early: cost_limit.)";
+      }
       const conversation = new Conversation(undefined, [{ role: "user", content: prompt }]);
       const result = await runAgent(conversation, { ...setup, ui: setup.ui(description) }, signal);
       if (usage) addUsage(usage, asApiUsage(result.usage)); // the task's cost includes its subagents'
       let answer = result.text.trim();
-      if (result.stop === "max_steps" || result.stop === "loop" || result.stop === "empty") {
+      const overCost = setup.maxCost !== undefined && setup.maxCost.spent() >= setup.maxCost.limit;
+      if (!overCost && (result.stop === "max_steps" || result.stop === "loop" || result.stop === "empty")) {
         // Out of steps in the middle of its research, stopped for repeating itself, or for replying twice with
-        // nothing: get what it found so far, rather than nothing. A report with no text leaves the run's own,
-        // which after two empty replies can be that of a reply cut off at the output limit.
+        // nothing: get what it found so far, rather than nothing. Skip the extra summarize call if the shared
+        // cost limit has already been reached.
         const request = `${stoppedBecause(result.stop)}. Don't call any more tools: reply now with what you found so far, and what you didn't get to.`;
         const { message } = await setup.callModel(withRequest(conversation.messages, request), signal, { summarize: true });
         if (usage) addUsage(usage, message.usage);
@@ -66,6 +71,7 @@ export function subagentTool(setup: SubagentSetup): Tool {
  */
 export function stoppedBecause(stop: RunResult["stop"]): string {
   if (stop === "empty") return "Two of your replies were empty";
+  if (stop === "cost_limit") return "You have reached the cost limit";
   return `You have run out of ${stop === "interrupted" ? "time" : "steps"}`;
 }
 

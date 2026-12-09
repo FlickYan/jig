@@ -1921,12 +1921,13 @@ describe("a hook configured as for Claude Code", () => {
 });
 
 describe("--max-cost", () => {
-  it("stops cleanly at a step boundary with exit code 9 and writes costUsd to --stats", async () => {
+  it("stops cleanly at a step boundary with exit code 9, writes costUsd to --stats, and emits limits.maxCost in --events", async () => {
     const api = await fakeMessagesApi(() => [{ tool: "bash", input: { command: "echo step" } }]);
     try {
       const file = join(outside, "cost-stats.json");
+      const eventsFile = join(outside, "cost-events.jsonl");
       const { code, output } = await runJig(
-        ["--no-sandbox", "--yes", "--model", "claude-sonnet-4-6", "--max-cost", "0.00001", "--stats", file, "Loop forever."],
+        ["--no-sandbox", "--yes", "--model", "claude-sonnet-4-6", "--max-cost", "0.00001", "--stats", file, "--events", eventsFile, "Loop forever."],
         { api, cwd: project },
       );
       assert.equal(code, 9, output);
@@ -1936,6 +1937,12 @@ describe("--max-cost", () => {
       assert.equal(stats.stop, "cost_limit");
       assert.equal(stats.events.costLimit, 1);
       assert.ok(typeof stats.costUsd === "number" && stats.costUsd > 0, `expected positive costUsd, got ${stats.costUsd}`);
+      const evts = (await readFile(eventsFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(evts[0].type, "start");
+      assert.equal(evts[0].limits.maxCost, 0.00001);
+      assert.equal(evts.at(-1).type, "end");
+      assert.equal(evts.at(-1).stop, "cost_limit");
+      assert.equal(evts.at(-1).exitCode, 9);
     } finally {
       api.close();
     }
