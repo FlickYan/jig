@@ -1,4 +1,9 @@
 bench/tasks/settings-crlf/** -text
-bench/*/tasks/** linguist-vendored
 bench/tasks/** linguist-vendored
+bench/evolve/tasks/** linguist-vendored
+bench/evolve2/tasks/** linguist-vendored
+bench/evolve2/make/** linguist-vendored
+bench/explore/tasks/** linguist-vendored
+bench/explore/make/** linguist-vendored
+bench/memory/** linguist-vendored
 examples/** linguist-vendored
