@@ -54,6 +54,7 @@ ${MODES.map((mode) => `                            ${mode.padEnd(6)} ${MODE_HELP
       --add-dir <dir>     let the file tools work in this directory too, and the sandbox write there
                           (repeatable; --add-dir / inside a container makes the whole system the project)
       --max-steps <n>     most steps per task, each a model call that may call tools (default: 50)
+      --max-cost <usd>    stop a task cleanly once estimated USD spend reaches this limit (exit code 9)
       --time-limit <s>    most seconds per task: at the limit jig stops, a model call or command still running
                           included, and --check and --reviewer don't start in its last quarter (default: none)
       --no-budget-notes   don't tell the model what is left of its budget: by default, once half the steps, or
@@ -146,7 +147,7 @@ A task given on the command line exits with 0 when the model finished, 1 on an e
 of steps (--max-steps), 3 when a reply hit the output limit or the context window, 4 when the model
 declined, 5 when tool calls needed approval and there was no terminal to ask (see --yes), 6 when the model
 made the same tool calls, with the same results, ${SAME_STEPS} steps in a row, 7 when it reached --time-limit,
-8 when the model gave a second reply with no text or tool call, and 130 when interrupted.`;
+8 when the model gave a second reply with no text or tool call, 9 when it reached --max-cost, and 130 when interrupted.`;
 
 async function main(argv = process.argv.slice(2)): Promise<void> {
   // The task is in jig's arguments, and models stop programs by matching command lines (pkill -f server.py),

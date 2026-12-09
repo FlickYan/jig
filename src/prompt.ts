@@ -66,6 +66,8 @@ export interface PromptOptions {
   custom?: string;
   /** The memory section: what memory is for, and the index of what is remembered (see memory.ts). */
   memory?: string;
+  /** Usage guidance reported by connected MCP servers during initialize (see mcp.ts, M35). */
+  mcpInstructions?: { server: string; text: string }[];
 }
 
 /**
@@ -88,7 +90,7 @@ export const REVIEW = `Before you finish, check your work against the task. Go t
  * --system-prompt's) and the environment, the rules for a one-shot run with --check, the skill catalog,
  * memory, and the project's instructions last, which win where they conflict with what comes before.
  */
-export function systemPrompt(cwd: string, { instructions = [], sandboxLimits, skills = "", dirs = [], oneShot = false, tools, custom, memory = "" }: PromptOptions = {}): string {
+export function systemPrompt(cwd: string, { instructions = [], sandboxLimits, skills = "", dirs = [], oneShot = false, tools, custom, memory = "", mcpInstructions = [] }: PromptOptions = {}): string {
   const has = (...names: string[]) => !tools || names.every((name) => tools.includes(name));
   const fileTools = !tools || tools.some((name) => FILE_TOOLS.includes(name));
   const prompt = custom?.trim() || `You are a coding agent running in the user's terminal. You help with software engineering tasks, like fixing bugs, adding features, refactoring and explaining code, by reading and editing files and running commands in the user's project.
@@ -108,7 +110,12 @@ Environment:
 - Git repository: ${gitRoot(cwd) ? "yes" : "no"}
 - Commands: ${sandboxLimits ? `run in a sandbox. ${sandboxLimits} Anything else fails with "Operation not permitted", "Read-only file system" or a connection error.` : "run directly on the user's machine."}
 - Today's date: ${new Date().toLocaleDateString("en-CA")}`;
-  return [prompt, oneShot ? ON_YOUR_OWN : "", skills, memory, projectInstructions(instructions)].filter(Boolean).join("\n\n");
+  return [prompt, oneShot ? ON_YOUR_OWN : "", skills, memory, formatMcpInstructions(mcpInstructions), projectInstructions(instructions)].filter(Boolean).join("\n\n");
+}
+
+function formatMcpInstructions(items: { server: string; text: string }[]): string {
+  if (items.length === 0) return "";
+  return items.map(({ server, text }) => `<mcp_instructions server="${server}">\n${text}\n</mcp_instructions>`).join("\n\n");
 }
 
 function projectInstructions(instructions: Instructions[]): string {

@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { addUsage, type RunResult, type Usage } from "./agent.ts";
 import type { CallModel } from "./model.ts";
+import { costOf } from "./prices.ts";
 import { writeAnew } from "./tools/util.ts";
 
 /** Calls made by another model than the session's: --escalate, --reviewer, or --fallback-model. */
@@ -98,7 +99,10 @@ export type Mechanism =
   // about, as it had changed before that command, or another file held its bytes.
   | "inputs.lost"
   | "inputs.copySkipped"
-  | "inputs.suppressed";
+  | "inputs.suppressed"
+  // M35: --max-cost hard stop fired, and unexpected mid-session prompt cache drop (without compaction).
+  | "costLimit"
+  | "cache.break";
 
 /**
  * Totals for a session in a JSON file (--stats), for scripts and evaluation harnesses: model calls,
@@ -111,6 +115,9 @@ export class Stats {
   /** The path is in /dev or /proc, /dev/stdout say, so it is written to as it is. */
   private readonly direct: boolean;
   private readonly started = Date.now();
+  private readonly primaryUsage: Usage = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
+  private hadMainCache = false;
+  private compactedSinceCall = false;
   private readonly data: {
     model: string;
     /** Why the last task ended (as in RunResult), "error" if it failed, or null while it runs. */
@@ -120,6 +127,10 @@ export class Stats {
     modelCalls: number;
     subagentModelCalls: number;
     usage: Usage;
+    /** Estimated USD spend across primary and auxiliary model shares, when all models are in prices.ts. */
+    costUsd?: number;
+    /** Fraction of input tokens served from prompt cache: cacheRead / (input + cacheWrite + cacheRead). */
+    cacheHitRate?: number;
     /** With --escalate, once a model took over: its calls and tokens, which the totals include. */
     escalated?: ShareTotals;
     /** With --reviewer: the reviewer's calls and tokens, which the totals include. */
@@ -162,10 +173,42 @@ export class Stats {
         const totals = (this.data[share.kind] ??= { model: share.model, modelCalls: 0, usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 } });
         totals.modelCalls++;
         addUsage(totals.usage, turn.message.usage);
+      } else {
+        addUsage(this.primaryUsage, turn.message.usage);
       }
+      // Detect unexpected mid-session prompt cache collapse on the main loop (excluding deliberate compaction).
+      if (!subagent && !share && !options?.summarize) {
+        const read = turn.message.usage.cache_read_input_tokens ?? 0;
+        const written = turn.message.usage.cache_creation_input_tokens ?? 0;
+        if (this.hadMainCache && !this.compactedSinceCall && read === 0 && (turn.message.usage.input_tokens > 0 || written > 0)) {
+          this.data.events["cache.break"] = (this.data.events["cache.break"] ?? 0) + 1;
+        }
+        if (read > 0 || written > 0) this.hadMainCache = true;
+        this.compactedSinceCall = false;
+      }
+      this.recomputeMetrics();
       this.write();
       return turn;
     };
+  }
+
+  /** Total estimated USD cost across primary and auxiliary shares (0 when unpriced). */
+  get costUsd(): number {
+    return this.data.costUsd ?? 0;
+  }
+
+  private recomputeMetrics(): void {
+    const totalIn = this.data.usage.input + this.data.usage.cacheWrite + this.data.usage.cacheRead;
+    if (totalIn > 0) {
+      this.data.cacheHitRate = Math.round((this.data.usage.cacheRead / totalIn) * 10_000) / 10_000;
+    }
+    const primary = costOf(this.data.model, this.primaryUsage);
+    const shares = [this.data.escalated, this.data.reviewed, this.data.fallback].filter((s): s is ShareTotals => !!s);
+    const shareCosts = shares.map((s) => costOf(s.model, s.usage));
+    if (primary !== undefined && shareCosts.every((c) => c !== undefined)) {
+      const sum = primary + shareCosts.reduce((acc, c) => acc + (c ?? 0), 0);
+      this.data.costUsd = Math.round(sum * 1_000_000) / 1_000_000;
+    }
   }
 
   toolCall(name: string): void {
@@ -174,6 +217,7 @@ export class Stats {
 
   /** Written at once: a run killed while the API is asked again, say, still shows that it was. */
   count(event: Mechanism): void {
+    if (event === "compaction" || event === "compaction.masked") this.compactedSinceCall = true;
     this.data.events[event] = (this.data.events[event] ?? 0) + 1;
     this.write();
   }

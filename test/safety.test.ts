@@ -2529,6 +2529,10 @@ describe("settings", () => {
     assert.throws(() => readSettings(dir), /"url" must use http: or https:/);
     await writeFile(join(dir, ".jig", "settings.json"), JSON.stringify({ mcpServers: { both: { command: "node", url: "http://127.0.0.1:8000/mcp" } } }));
     assert.throws(() => readSettings(dir), /cannot set both "command" and "url"/);
+    await writeFile(join(dir, ".jig", "settings.json"), JSON.stringify({ mcpServers: { filtered: { command: "node", tools: [123] } } }));
+    assert.throws(() => readSettings(dir), /"tools" must be a list of tool names/);
+    await writeFile(join(dir, ".jig", "settings.json"), JSON.stringify({ mcpServers: { filtered: { command: "node", tools: ["  "] } } }));
+    assert.throws(() => readSettings(dir), /"tools" must be a list of tool names/);
     await writeFile(
       join(dir, ".jig", "settings.json"),
       JSON.stringify({ mcpServers: { mem: { url: "http://127.0.0.1:8000/mcp", headers: { Authorization: "Bearer super-secret-val" } } } }),

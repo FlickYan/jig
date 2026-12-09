@@ -27,6 +27,7 @@ import { type Api, apiKeyFor, APIS, type CallModel, contextWindow, createModel, 
 import { MAX_OUTPUTS, outputProblem, readOutputs } from "./outputs.ts";
 import { MODE_HELP, MODES, Permissions, type Mode } from "./permissions.ts";
 import { overview, type Part } from "./overview.ts";
+import { costOf } from "./prices.ts";
 import { type Instructions, loadInstructions, REVIEW, subagentPrompt, systemPrompt } from "./prompt.ts";
 import { reviewer } from "./review.ts";
 import { createSandbox, lockedGitPaths, sandboxProblem, sharedPlaces } from "./sandbox.ts";
@@ -54,7 +55,7 @@ export type Ending = RunResult["stop"] | "error";
  * task that stopped short: `jig "fix the tests" && git commit` shouldn't commit after the step limit.
  * Any other ending, a failure included, is 1.
  */
-export const EXIT_CODES: Partial<Record<Ending, number>> = { end_turn: 0, max_steps: 2, max_tokens: 3, model_context_window_exceeded: 3, refusal: 4, unapproved: 5, loop: 6, time_limit: 7, empty: 8, interrupted: 130 };
+export const EXIT_CODES: Partial<Record<Ending, number>> = { end_turn: 0, max_steps: 2, max_tokens: 3, model_context_window_exceeded: 3, refusal: 4, unapproved: 5, loop: 6, time_limit: 7, empty: 8, cost_limit: 9, interrupted: 130 };
 
 // With no terminal, how many tool calls that need approval a task may make before it stops (see authorize),
 // and why it stopped, as the calls left in the reply and the user are told.
@@ -144,6 +145,7 @@ const OPTIONS = {
   cwd: { type: "string", short: "C", default: "." },
   "add-dir": { type: "string", multiple: true, default: [] },
   "max-steps": { type: "string", default: "50" },
+  "max-cost": { type: "string" },
   "time-limit": { type: "string" },
   "budget-notes": { type: "boolean", default: true },
   "early-budget-notes": { type: "boolean" },
@@ -281,6 +283,8 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
   if (!MODES.includes(mode)) throw new Error(`--mode must be one of: ${MODES.join(", ")}`);
   const maxSteps = Number(values["max-steps"]);
   if (!Number.isInteger(maxSteps) || maxSteps < 1) throw new Error("--max-steps must be a positive integer");
+  const maxCostUsd = values["max-cost"] === undefined ? undefined : Number(values["max-cost"]);
+  if (maxCostUsd !== undefined && !(Number.isFinite(maxCostUsd) && maxCostUsd > 0)) throw new Error("--max-cost must be a positive number of USD");
   const timeLimit = values["time-limit"] === undefined ? undefined : Number(values["time-limit"]);
   if (timeLimit !== undefined && !(timeLimit > 0 && timeLimit * 1000 < 2 ** 31)) throw new Error("--time-limit must be a positive number of seconds, under 24 days");
   const compactAt = Number(values["compact-at"]);
@@ -455,10 +459,23 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
   const research = new Permissions("plan", cwd, { deny, contained, dirs });
   const researchFrom = (extra: Tool[]) => [...own, ...extra].filter((tool) => tool.kind === "read" || tool.kind === "run");
   let researchTools = researchFrom(extensions);
-  const metered = (callModel: CallModel, subagent = false, share?: Share) => {
+  let taskCostUsd = 0;
+  const metered = (callModel: CallModel, subagent = false, share?: Share): CallModel => {
     const counted = stats?.meter(callModel, { subagent, share }) ?? callModel;
     // Those of a subagent or the reviewer are no step's: the events say whose they are.
-    return events?.meter(counted, share?.model ?? model, subagent ? (share?.kind === "reviewed" ? "review" : "subagent") : undefined) ?? counted;
+    const withEventsCall = events?.meter(counted, share?.model ?? model, subagent ? (share?.kind === "reviewed" ? "review" : "subagent") : undefined) ?? counted;
+    const pricedModel = share?.model ?? model;
+    return async (messages, signal, options) => {
+      const turn = await withEventsCall(messages, signal, options);
+      const callUsage: Usage = {
+        input: turn.message.usage.input_tokens,
+        cacheWrite: turn.message.usage.cache_creation_input_tokens ?? 0,
+        cacheRead: turn.message.usage.cache_read_input_tokens ?? 0,
+        output: turn.message.usage.output_tokens,
+      };
+      taskCostUsd += costOf(turn.message.model, callUsage) ?? costOf(pricedModel, callUsage) ?? 0;
+      return turn;
+    };
   };
   const newSubagentModel = () => {
     const system = subagentPrompt(cwd, { instructions, sandboxLimits: sandbox?.limits, dirs, tools: named(researchTools) });
@@ -511,6 +528,7 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
       sandboxLimits: sandbox?.limits,
       skills: skillCatalog(skills),
       memory: memoryPrompt(memories, { proposing: proposingMemory }),
+      mcpInstructions: mcp.instructions,
       dirs,
       oneShot,
       tools: named(tools),
@@ -737,6 +755,8 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
     const told = notes.length ? [notes.map((note) => `(Note from jig: ${note})`).join("\n")] : [];
     notes.length = 0;
     unapproved = 0;
+    taskCostUsd = 0;
+    const maxCost = maxCostUsd === undefined ? undefined : { limit: maxCostUsd, spent: () => taskCostUsd };
     const ending = await asTask(async (signal) => {
       // At the deadline the task stops as Ctrl+C stops it, a model call or a command still running included,
       // so nothing it does runs on into what comes after it (on Terminal-Bench, the hidden tests).
@@ -753,10 +773,10 @@ async function start(values: Values, { given, skillsVerb, memoryVerb }: Request,
         conversation.push({ role: "user", content: message }, undefined, message === text ? undefined : text);
         started = Date.now();
         // The model --escalate hands over to gets them too: it runs in the same loop.
-        const budgetNotes = values["budget-notes"] ? { begun, deadline, early: values["early-budget-notes"] ?? true } : undefined;
+        const budgetNotes = values["budget-notes"] ? { begun, deadline, early: values["early-budget-notes"] ?? true, ...(maxCost && { cost: maxCost }) } : undefined;
         // The task is the message without the overview. A compaction before the first step keeps it in place
         // of the message, so jig's notes, which the model hasn't seen yet, stay in it.
-        result = await runAgent(conversation, { ...agent, task: [...told, text].join("\n\n"), checkUntil, budgetNotes }, signal);
+        result = await runAgent(conversation, { ...agent, task: [...told, text].join("\n\n"), checkUntil, budgetNotes, maxCost }, signal);
         // A listener that threw at the wrap-up's call event, say, after which the loop called it no more.
         events?.check();
       } finally {
@@ -1157,6 +1177,7 @@ function report(result: RunResult, ms: number, maxSteps: number): void {
     loop: `Stopped: the model made the same tool calls, and got the same results, ${SAME_STEPS} steps in a row.`,
     empty: "", // the loop has said so
     time_limit: "Stopped at the time limit (--time-limit).",
+    cost_limit: "Stopped at the USD cost limit (--max-cost).",
     unapproved: `Stopped: ${NO_APPROVER}. Rules in jig's settings can allow them too.`,
   };
   const note = notes[result.stop] ?? `Stopped (${result.stop}).`;

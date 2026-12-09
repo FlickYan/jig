@@ -11,9 +11,17 @@ import { VERSION } from "./version.ts";
 const CONNECT_TIMEOUT = 30_000;
 const CALL_TIMEOUT = 300_000;
 const MAX_NAME = 64; // the longest tool name the APIs take
+const MAX_SERVER_INSTRUCTIONS = 4_000; // cap server-provided instructions to keep system prompt bounded
+
+export interface McpInstruction {
+  server: string;
+  text: string;
+}
 
 export interface McpServers {
   tools: Tool[];
+  /** Usage guidance reported by connected MCP servers during initialize (M35). */
+  instructions: McpInstruction[];
   /** For the user: how many tools each server brought. */
   status: string[];
   /** For the user: the servers that failed to start, and why, and the tools whose names clashed. */
@@ -30,14 +38,26 @@ export interface McpServers {
  * Stdio servers run outside the sandbox: they are programs the user chose to run.
  */
 export async function connectMcpServers(servers: Record<string, McpServerConfig>, cwd: string): Promise<McpServers> {
-  const connections = Object.entries(servers).map(([name, config]) => connection(name, config, cwd));
+  const entries = Object.entries(servers);
+  const connections = entries.map(([name, config]) => connection(name, config, cwd));
   const found: Found[] = [];
+  const instructionsByServer = new Map<string, string>();
   const status: string[] = [];
   const errors: string[] = [];
   await Promise.all(
-    connections.map(async (server) => {
+    connections.map(async (server, idx) => {
+      const config = entries[idx][1];
       try {
         const client = await server.client();
+        const serverInstructions = client.getInstructions()?.trim();
+        if (serverInstructions) {
+          instructionsByServer.set(
+            server.name,
+            serverInstructions.length > MAX_SERVER_INSTRUCTIONS
+              ? `${serverInstructions.slice(0, MAX_SERVER_INSTRUCTIONS)}\n[... truncated]`
+              : serverInstructions,
+          );
+        }
         const listed: McpTool[] = [];
         let cursor: string | undefined;
         do {
@@ -45,8 +65,19 @@ export async function connectMcpServers(servers: Record<string, McpServerConfig>
           listed.push(...page.tools);
           cursor = page.nextCursor;
         } while (cursor);
-        found.push(...listed.map((tool) => ({ server, tool })));
-        status.push(`MCP server "${server.name}": ${listed.length} tool${listed.length === 1 ? "" : "s"}`);
+        let selected = listed;
+        if (config.tools) {
+          const allow = new Set(config.tools);
+          selected = listed.filter((tool) => allow.has(tool.name));
+          const offered = new Set(listed.map((tool) => tool.name));
+          const missing = config.tools.filter((name) => !offered.has(name));
+          if (missing.length) {
+            errors.push(`MCP server "${server.name}" has no tool${missing.length === 1 ? "" : "s"} named ${missing.join(", ")} (from its "tools" filter).`);
+          }
+        }
+        found.push(...selected.map((tool) => ({ server, tool })));
+        const filtered = config.tools && selected.length !== listed.length ? ` (filtered from ${listed.length})` : "";
+        status.push(`MCP server "${server.name}": ${selected.length} tool${selected.length === 1 ? "" : "s"}${filtered}`);
       } catch (err) {
         await server.close();
         errors.push(`The MCP server "${server.name}" failed to start: ${(err as Error).message}`);
@@ -54,9 +85,12 @@ export async function connectMcpServers(servers: Record<string, McpServerConfig>
     }),
   );
   found.sort((a, b) => connections.indexOf(a.server) - connections.indexOf(b.server)); // the settings' order, not the order they answered in
+  const instructions: McpInstruction[] = entries
+    .map(([name]) => (instructionsByServer.has(name) ? { server: name, text: instructionsByServer.get(name)! } : undefined))
+    .filter((entry): entry is McpInstruction => !!entry);
   const { tools, renamed, clashes } = named(found);
   errors.push(...clashes);
-  return { tools, status, errors, renamed, close: async () => void (await Promise.allSettled(connections.map((server) => server.close()))) };
+  return { tools, instructions, status, errors, renamed, close: async () => void (await Promise.allSettled(connections.map((server) => server.close()))) };
 }
 
 type Found = { server: Connection; tool: McpTool };

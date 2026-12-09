@@ -340,6 +340,7 @@ describe("MCP", () => {
           protocolVersion: (body.params?.protocolVersion as string) ?? "2025-03-26",
           capabilities: { tools: {} },
           serverInfo: { name: "cuemem-http", version: "0.12.0" },
+          instructions: "Call recall before answering questions about past sessions.",
         };
       } else if (body.method === "tools/list") {
         result = {
@@ -385,6 +386,23 @@ describe("MCP", () => {
       assert.equal(remember.kind, "external");
       assert.equal(await recall.run({ query: "coffee" }, context()), 'recall:{"query":"coffee"}');
       assert.ok(seenAuth.every((header) => header === "Bearer canary-bearer-token"), `unexpected auth headers: ${seenAuth.join(", ")}`);
+      // M35: server instructions captured and rendered into systemPrompt
+      assert.deepEqual(connected.instructions, [
+        { server: "cuemem", text: "Call recall before answering questions about past sessions." },
+      ]);
+      const promptWithMcp = systemPrompt(dir, { mcpInstructions: connected.instructions });
+      assert.match(promptWithMcp, /<mcp_instructions server="cuemem">\nCall recall before answering questions about past sessions\.\n<\/mcp_instructions>/);
+      // M35: per-server tool allow-list filters exposed tools and warns on missing names
+      const filtered = await connect({
+        cuemem: {
+          url: `http://127.0.0.1:${port}/mcp`,
+          headers: { Authorization: "Bearer ${JIG_TEST_MCP_TOKEN}" },
+          tools: ["recall", "nonexistent"],
+        },
+      });
+      assert.deepEqual(filtered.tools.map((t) => t.definition.name), ["mcp__cuemem__recall"]);
+      assert.match(filtered.status[0], /1 tool \(filtered from 2\)/);
+      assert.match(filtered.errors[0], /has no tool named nonexistent/);
     } finally {
       if (prev === undefined) delete process.env.JIG_TEST_MCP_TOKEN;
       else process.env.JIG_TEST_MCP_TOKEN = prev;

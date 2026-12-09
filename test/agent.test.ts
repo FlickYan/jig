@@ -9,6 +9,7 @@ import { Conversation } from "../src/conversation.ts";
 import { OutputFiles } from "../src/tools/bash.ts";
 import { type CallModel, effortFor, type ModelTurn } from "../src/model.ts";
 import { toChatMessages } from "../src/openai.ts";
+import { Stats } from "../src/stats.ts";
 import { TOOLS, type Tool } from "../src/tools/index.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
 
@@ -1283,5 +1284,81 @@ describe("Claude adaptive effort and refusal fallback recovery", () => {
     const res2 = await runAgent(s2.conversation, s2.options);
     assert.equal(res2.stop, "refusal");
     assert.equal(s2.conversation.messages.length, 1);
+  });
+});
+
+describe("cost budget hard stop and prompt cache telemetry (M35)", () => {
+  it("stops cleanly at maxCost after tool results with no unanswered tool_use and injects cost budget notes", async () => {
+    const workDir = await tempDir("jig-m35-");
+    let spent = 0;
+    const events: string[] = [];
+    const notices: string[] = [];
+    const replies = [
+      reply([toolUse("t1", "bash", { command: "echo one" })]),
+      reply([toolUse("t2", "bash", { command: "echo two" })]),
+      reply([text("Should never run step 3")]),
+    ];
+    let idx = 0;
+    const callModel: CallModel = async () => {
+      spent += 0.3; // step 1 -> $0.30 (60% of $0.50, triggers cost budget note), step 2 -> $0.60 (>= $0.50, hard stops!)
+      return replies[idx++];
+    };
+    const conversation = new Conversation();
+    conversation.push({ role: "user", content: "Run commands." });
+    const res = await runAgent(conversation, {
+      callModel,
+      tools: TOOLS,
+      cwd: workDir,
+      maxSteps: 10,
+      compactAt: 0,
+      authorize: async () => null,
+      maxCost: { limit: 0.5, spent: () => spent },
+      budgetNotes: { begun: Date.now(), early: false, cost: { limit: 0.5, spent: () => spent } },
+      count: (e) => void events.push(e),
+      ui: { toolCall() {}, toolResult() {}, notice: (n) => void notices.push(n) },
+    });
+    assert.equal(res.stop, "cost_limit");
+    assert.equal(res.steps, 2);
+    assert.ok(events.includes("budgetNote"), "50%+ cost spend triggers budget note");
+    assert.ok(events.includes("costLimit"));
+    assert.ok(notices.some((n) => n.includes("Stopped at cost limit")));
+    // Verify conversation ends with tool_result (no dangling tool_use) and contains the cost budget note
+    const step1User = conversation.messages[2].content as Array<{ type: string; text?: string }>;
+    assert.ok(step1User.some((b) => b.type === "text" && b.text?.includes("$0.300 of $0.50 budget spent")));
+    const lastContent = conversation.messages.at(-1)!.content as Array<{ type: string; tool_use_id?: string }>;
+    assert.ok(lastContent.some((b) => b.type === "tool_result" && b.tool_use_id === "t2"));
+  });
+
+  it("records costUsd, cacheHitRate, and detects unexpected mid-session cache.break in Stats", async () => {
+    const workDir = await tempDir("jig-m35-");
+    const file = join(workDir, "stats-m35.json");
+    const stats = new Stats(file, "claude-sonnet-4-6");
+    const usages = [
+      { input_tokens: 100, cache_creation_input_tokens: 900, cache_read_input_tokens: 0, output_tokens: 50 },
+      { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 900, output_tokens: 50 },
+      // Deliberate compaction before step 3 -> cacheRead=0 must NOT count as cache.break
+      { input_tokens: 200, cache_creation_input_tokens: 800, cache_read_input_tokens: 0, output_tokens: 50 },
+      // Unexplained cache drop on step 4 -> MUST count as cache.break
+      { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 50 },
+    ];
+    let i = 0;
+    const metered = stats.meter(async () => ({
+      message: { content: [text("ok")], stop_reason: "end_turn", usage: usages[i++] } as Anthropic.Beta.BetaMessage,
+      malformed: new Map(),
+    }));
+    await metered([]);
+    await metered([]);
+    stats.count("compaction");
+    await metered([]);
+    await metered([]);
+    const saved = JSON.parse(await readFile(file, "utf8")) as {
+      costUsd: number;
+      cacheHitRate: number;
+      events: Record<string, number>;
+    };
+    assert.ok(saved.costUsd > 0 && Math.abs(saved.costUsd - stats.costUsd) < 1e-9);
+    // Total input = (100+900) + (100+900) + (200+800) + 1000 = 4000; cacheRead = 900 -> 0.225
+    assert.equal(saved.cacheHitRate, 0.225);
+    assert.equal(saved.events["cache.break"], 1, "flags only the unexplained drop, ignoring deliberate compaction");
   });
 });

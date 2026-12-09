@@ -39,10 +39,14 @@ export type McpServerConfig =
       command: string;
       args?: string[];
       env?: Record<string, string>;
+      /** Optional tool allow-list (raw MCP tool names) to keep tool-schema token cost bounded. */
+      tools?: string[];
     }
   | {
       url: string;
       headers?: Record<string, string>;
+      /** Optional tool allow-list (raw MCP tool names) to keep tool-schema token cost bounded. */
+      tools?: string[];
     };
 
 /** What a settings file sets. The user's and a trusted project's are merged (mergeSettings). */
@@ -219,6 +223,12 @@ function parse(text: string, file: string, warnings: string[]): Settings {
     const hasUrl = typeof server?.url === "string";
     if (hasCommand && hasUrl) fail(`MCP server "${name}" cannot set both "command" and "url"`);
     if (!hasCommand && !hasUrl) fail(`MCP server "${name}" needs a "command" or "url"`);
+    if (server.tools !== undefined) {
+      if (!Array.isArray(server.tools) || server.tools.some((tool) => typeof tool !== "string" || !tool.trim())) {
+        fail(`MCP server "${name}": "tools" must be a list of tool names`);
+      }
+    }
+    const allowedTools = server.tools ? (server.tools as string[]).map((tool) => tool.trim()) : undefined;
     if (hasUrl) {
       let parsedUrl: URL;
       try {
@@ -242,13 +252,19 @@ function parse(text: string, file: string, warnings: string[]): Settings {
       settings.mcpServers[name] = {
         url: server.url as string,
         headers: server.headers as Record<string, string> | undefined,
+        ...(allowedTools && { tools: allowedTools }),
       };
       continue;
     }
     if (server.args !== undefined && !(Array.isArray(server.args) && server.args.every((arg) => typeof arg === "string"))) {
       fail(`MCP server "${name}": "args" must be a list of strings`);
     }
-    settings.mcpServers[name] = { command: server.command as string, args: server.args as string[] | undefined, env: server.env as Record<string, string> | undefined };
+    settings.mcpServers[name] = {
+      command: server.command as string,
+      args: server.args as string[] | undefined,
+      env: server.env as Record<string, string> | undefined,
+      ...(allowedTools && { tools: allowedTools }),
+    };
   }
   return settings;
 }

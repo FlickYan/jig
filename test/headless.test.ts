@@ -1513,7 +1513,7 @@ describe("a one-shot run's exit code", () => {
 
   it("is listed in --help", () => {
     const help = execFileSync(process.execPath, [cli, "--help"], { encoding: "utf8" }).replace(/\s+/g, " ");
-    assert.match(help, /exits with 0 when the model finished, 1 on an error, 2 when it ran out of steps \(--max-steps\), 3 when a reply hit the output limit or the context window, 4 when the model declined, 5 when tool calls needed approval and there was no terminal to ask \(see --yes\), 6 when the model made the same tool calls, with the same results, 5 steps in a row, 7 when it reached --time-limit, 8 when the model gave a second reply with no text or tool call, and 130 when interrupted\./);
+    assert.match(help, /exits with 0 when the model finished, 1 on an error, 2 when it ran out of steps \(--max-steps\), 3 when a reply hit the output limit or the context window, 4 when the model declined, 5 when tool calls needed approval and there was no terminal to ask \(see --yes\), 6 when the model made the same tool calls, with the same results, 5 steps in a row, 7 when it reached --time-limit, 8 when the model gave a second reply with no text or tool call, 9 when it reached --max-cost, and 130 when interrupted\./);
   });
 });
 
@@ -1914,6 +1914,28 @@ describe("a hook configured as for Claude Code", () => {
       );
       assert.deepEqual([stops[0].cwd, stops[0].session_path.endsWith(".jsonl")], [await realpath(project), true]);
       assert.deepEqual(JSON.parse(await readFile(file, "utf8")).events, { overview: 1, "hook.stopBlocked": 1 });
+    } finally {
+      api.close();
+    }
+  });
+});
+
+describe("--max-cost", () => {
+  it("stops cleanly at a step boundary with exit code 9 and writes costUsd to --stats", async () => {
+    const api = await fakeMessagesApi(() => [{ tool: "bash", input: { command: "echo step" } }]);
+    try {
+      const file = join(outside, "cost-stats.json");
+      const { code, output } = await runJig(
+        ["--no-sandbox", "--yes", "--model", "claude-sonnet-4-6", "--max-cost", "0.00001", "--stats", file, "Loop forever."],
+        { api, cwd: project },
+      );
+      assert.equal(code, 9, output);
+      assert.equal(api.requests.length, 1);
+      assert.match(output, /cost limit/i);
+      const stats = JSON.parse(await readFile(file, "utf8"));
+      assert.equal(stats.stop, "cost_limit");
+      assert.equal(stats.events.costLimit, 1);
+      assert.ok(typeof stats.costUsd === "number" && stats.costUsd > 0, `expected positive costUsd, got ${stats.costUsd}`);
     } finally {
       api.close();
     }

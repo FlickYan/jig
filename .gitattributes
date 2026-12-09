@@ -1,1 +1,4 @@
 bench/tasks/settings-crlf/** -text
+bench/*/tasks/** linguist-vendored
+bench/tasks/** linguist-vendored
+examples/** linguist-vendored

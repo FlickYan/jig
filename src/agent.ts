@@ -105,12 +105,14 @@ export interface AgentOptions {
   checkUntil?: number;
   /**
    * Budget notes (on unless --no-budget-notes): once half the steps are used, or half the time when there is a `deadline` (--time-limit;
-   * with `begun`, when the task began, as Date.now() gives them), a note after each step's tool results says
+   * with `begun`, when the task began, as Date.now() gives them), or half of `--max-cost`, a note after each step's tool results says
    * how much is used, and before the last step that it is the last (see budgetNote). Only a task's own loop
    * has them: a subagent's or the reviewer's steps are their own. `early` (on unless --no-early-budget-notes)
    * starts them once EARLY_NOTES steps or fewer are left too, and has each say what a step is (ONE_REPLY).
    */
-  budgetNotes?: { begun: number; deadline?: number; early?: boolean };
+  budgetNotes?: { begun: number; deadline?: number; early?: boolean; cost?: { limit: number; spent(): number } };
+  /** Hard USD spend cap (--max-cost, M35): stops cleanly once estimated task spend reaches `limit`. */
+  maxCost?: { limit: number; spent(): number };
   /**
    * --finish-gate: the first time the model stops with a step left, before checkUntil, what the task's own
    * calls did, with no model call, may send it back once (see finishGap): a file changed after the last
@@ -176,7 +178,7 @@ export interface RunResult {
    * "unapproved" is the CLI's: it stops a task whose tool calls keep needing an approval nobody can give.
    * So is "time_limit": it stops a task at --time-limit.
    */
-  stop: Anthropic.Beta.BetaStopReason | "max_steps" | "interrupted" | "loop" | "empty" | "unapproved" | "time_limit";
+  stop: Anthropic.Beta.BetaStopReason | "max_steps" | "interrupted" | "loop" | "empty" | "unapproved" | "time_limit" | "cost_limit";
   /**
    * Text of the final reply, after that of the replies it continues if they were cut off at the output limit.
    * At max_steps, the wrap-up's, if there was one (see AgentOptions.wrapUp).
@@ -272,6 +274,11 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
   };
 
   for (let step = 1; step <= opts.maxSteps; step++) {
+    if (opts.maxCost && step > 1 && opts.maxCost.spent() >= opts.maxCost.limit) {
+      opts.count?.("costLimit");
+      opts.ui.notice(`Stopped at cost limit ($${opts.maxCost.spent().toFixed(4)} >= $${opts.maxCost.limit.toFixed(2)}).`);
+      return result("cost_limit", step - 1);
+    }
     let reply: Message;
     let malformed: Map<string, string>;
     let offered: string[] | undefined;
@@ -527,6 +534,11 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
     }
 
     if (signal?.aborted) return result("interrupted", step);
+    if (opts.maxCost && opts.maxCost.spent() >= opts.maxCost.limit) {
+      opts.count?.("costLimit");
+      opts.ui.notice(`Stopped at cost limit ($${opts.maxCost.spent().toFixed(4)} >= $${opts.maxCost.limit.toFixed(2)}).`);
+      return result("cost_limit", step);
+    }
 
     // The same calls with the same results, step after step: what the model sees doesn't change, so neither
     // will what it does, and it would spend the steps left on them (milestone 27's trained model made the
@@ -612,13 +624,15 @@ const ONE_REPLY = "A step is one reply: all its tool calls run before your next 
  * a deadline the time left, once half of either is used, or with `early` once EARLY_NOTES steps or fewer are
  * left; before the last step, LAST_STEP instead; nothing after it, where no step follows.
  */
-function budgetNote(step: number, maxSteps: number, { begun, deadline, early }: NonNullable<AgentOptions["budgetNotes"]>): { text: string; event: Mechanism } | undefined {
+function budgetNote(step: number, maxSteps: number, { begun, deadline, early, cost }: NonNullable<AgentOptions["budgetNotes"]>): { text: string; event: Mechanism } | undefined {
   if (step >= maxSteps) return undefined;
   // ONE_REPLY follows the note's first sentence.
   const note = ([first, ...rest]: string[]) => `(Note from jig: ${[first, ...(early ? [ONE_REPLY] : []), ...rest].join(" ")})`;
   if (step === maxSteps - 1) return { text: note(LAST_STEP), event: "budgetNote.lastStep" };
   const now = Date.now();
-  const half = 2 * step >= maxSteps || (deadline !== undefined && 2 * (now - begun) >= deadline - begun);
+  const spent = cost?.spent();
+  const costHalf = cost !== undefined && spent !== undefined && spent >= 0.5 * cost.limit;
+  const half = 2 * step >= maxSteps || (deadline !== undefined && 2 * (now - begun) >= deadline - begun) || costHalf;
   if (!half && !(early && maxSteps - step <= EARLY_NOTES)) return undefined;
   let time = "";
   if (deadline !== undefined) {
@@ -627,7 +641,8 @@ function budgetNote(step: number, maxSteps: number, { begun, deadline, early }: 
     const [all, allUnit] = inUnits(deadline - begun);
     time = `, with ${left}${unit === allUnit ? "" : ` ${unit}`} of ${all} ${allUnit} left`;
   }
-  return { text: note([`you have used ${step} of your ${maxSteps} steps${time}.`]), event: half ? "budgetNote" : "budgetNote.early" };
+  const spendNote = cost !== undefined && spent !== undefined ? `, $${spent.toFixed(3)} of $${cost.limit.toFixed(2)} budget spent` : "";
+  return { text: note([`you have used ${step} of your ${maxSteps} steps${time}${spendNote}.`]), event: half ? "budgetNote" : "budgetNote.early" };
 }
 
 /** A time as the model is told it, rounded down: in minutes from 2 minutes up, else in seconds. */
