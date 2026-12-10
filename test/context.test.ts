@@ -849,4 +849,41 @@ describe("two-stage compaction (observation masking + verification checklist)", 
     assert.equal(estimateTokens(undefined), 1);
     assert.equal(estimateTokens(""), 1);
   });
+
+  it("collapses superseded read_file results in maskObservations and streams SessionFile.firstRequest across 16 KiB chunks (M39)", async () => {
+    const fileBody = Array.from({ length: 20 }, (_, i) => `${i + 1}\tconst v${i} = ${i}; // code`).join("\n");
+    const conversation = new Conversation(undefined, [
+      { role: "user", content: "refactor app.ts" },
+      { role: "assistant", content: [toolUse("r1", "read_file", { path: "src/app.ts" }), toolUse("r2", "read_file", { path: "src/keep.ts" })] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "r1", content: fileBody },
+          { type: "tool_result", tool_use_id: "r2", content: fileBody },
+        ],
+      },
+      { role: "assistant", content: [toolUse("e1", "edit_file", { path: "src/app.ts", old_string: "v0", new_string: "v0_new" }), toolUse("e2", "edit_file", { path: "src/keep.ts", old_string: "missing", new_string: "x" })] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "e1", content: "Edited src/app.ts" },
+          { type: "tool_result", tool_use_id: "e2", content: "old_string was not found", is_error: true },
+        ],
+      },
+      { role: "assistant", content: [text("Done editing.")] },
+      { role: "user", content: "next" },
+    ]);
+    const masked = maskObservations(conversation, { keepRecent: 4, minChars: 5000 });
+    assert.ok(masked && masked.masked === 1, "only the read superseded by a successful edit is collapsed");
+    const [res1, res2] = conversation.messages[2].content as Array<{ content: string }>;
+    assert.match(res1.content, /earlier read_file of src\/app\.ts superseded \(modified by later edit\/write;/);
+    assert.equal(res2.content, fileBody, "failed edit_file must not supersede earlier read_file");
+
+    // Streaming SessionFile.firstRequest past a >20 KiB start line with multi-byte UTF-8 across chunk boundary
+    const bigPath = join(dir, "streaming-first-request.jsonl");
+    const bigStart = JSON.stringify({ type: "start", cwd: dir, model: "m", date: "", system: "你好世界".repeat(4500) });
+    const reqLine = JSON.stringify({ type: "message", request: "Fix UTF-8 streaming!", message: { role: "user", content: "Fix UTF-8 streaming!" } });
+    await writeFile(bigPath, `${bigStart}\n${reqLine}\n${"{\"type\":\"message\"}\n".repeat(200)}`);
+    assert.equal(SessionFile.firstRequest(bigPath), "Fix UTF-8 streaming!");
+  });
 });

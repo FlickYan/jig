@@ -50,6 +50,8 @@ export interface MaskOptions {
   keepEnds?: number;
   /** Keep failed tool outputs (is_error: true) intact unless 3x larger than minChars, keeping a longer tail (default: true). */
   preserveErrors?: boolean;
+  /** Collapse older read_file results superseded by a later read of the same slice or edit/write on the same file (default: true). */
+  dedupeReads?: boolean;
 }
 
 /** Short label for a tool_use block ("read_file: src/app.ts", "bash: npm test") to embed in masked stubs. */
@@ -80,7 +82,7 @@ function toolUseLabel(name: string, input: unknown): string {
  */
 export function maskObservations(
   conversation: Conversation,
-  { keepRecent = 4, minChars = 1200, keepEnds = 200, preserveErrors = true }: MaskOptions = {},
+  { keepRecent = 4, minChars = 1200, keepEnds = 200, preserveErrors = true, dedupeReads = true }: MaskOptions = {},
 ): { before: number; after: number; masked: number } | undefined {
   const cutoff = Math.max(0, conversation.messages.length - keepRecent);
   if (cutoff === 0) return undefined;
@@ -88,14 +90,40 @@ export function maskObservations(
   let masked = 0;
   let firstMasked = -1;
 
-  // Map tool_use_id -> human-readable tool + target label so masked stubs remind the model what ran.
+  // Map tool_use_id -> human-readable tool + target label, and track read_file / edit_file / write_file
+  // positions across the entire conversation so stale earlier reads can be collapsed cleanly.
   const toolLabels = new Map<string, string>();
-  for (let i = 0; i < cutoff; i++) {
+  const readCalls = new Map<string, { path: string; sliceKey: string; msgIndex: number }>();
+  const latestReadSlice = new Map<string, number>();
+  const latestWritePath = new Map<string, number>();
+  const failedToolUseIds = new Set<string>();
+  for (let i = 0; i < conversation.messages.length; i++) {
+    const message = conversation.messages[i];
+    if (!Array.isArray(message.content)) continue;
+    if (message.role === "user") {
+      for (const block of message.content) {
+        if (block.type === "tool_result" && block.is_error === true && typeof block.tool_use_id === "string") {
+          failedToolUseIds.add(block.tool_use_id);
+        }
+      }
+    }
+  }
+  for (let i = 0; i < conversation.messages.length; i++) {
     const message = conversation.messages[i];
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (const block of message.content) {
-      if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
-        toolLabels.set(block.id, toolUseLabel(block.name, block.input));
+      if (block.type !== "tool_use" || typeof block.id !== "string" || typeof block.name !== "string") continue;
+      if (i < cutoff) toolLabels.set(block.id, toolUseLabel(block.name, block.input));
+      if (!dedupeReads || failedToolUseIds.has(block.id)) continue;
+      const obj = block.input && typeof block.input === "object" ? (block.input as Record<string, unknown>) : undefined;
+      const path = typeof obj?.path === "string" ? obj.path : undefined;
+      if (!path) continue;
+      if (block.name === "read_file") {
+        const sliceKey = `${path}\0${obj?.offset ?? 1}\0${obj?.limit ?? ""}`;
+        readCalls.set(block.id, { path, sliceKey, msgIndex: i });
+        latestReadSlice.set(sliceKey, i);
+      } else if (block.name === "edit_file" || block.name === "write_file") {
+        latestWritePath.set(path, i);
       }
     }
   }
@@ -105,10 +133,33 @@ export function maskObservations(
       let changed = false;
       const content = message.content.map((block) => {
         if (block.type !== "tool_result" || typeof block.content !== "string") return block;
-        const isErr = block.is_error === true;
-        const threshold = preserveErrors && isErr ? minChars * 3 : minChars;
-        if (block.content.length <= threshold) return block;
         const output = block.content;
+        const isErr = block.is_error === true;
+        // Collapse stale read_file results whose file was later edited/written or re-read with the same slice.
+        if (dedupeReads && !isErr && output.length > 200 && typeof block.tool_use_id === "string") {
+          const readInfo = readCalls.get(block.tool_use_id);
+          if (readInfo) {
+            const laterWrite = latestWritePath.get(readInfo.path);
+            const laterRead = latestReadSlice.get(readInfo.sliceKey);
+            const reason =
+              laterWrite !== undefined && laterWrite > readInfo.msgIndex
+                ? "modified by later edit/write"
+                : laterRead !== undefined && laterRead > readInfo.msgIndex
+                  ? "re-read later"
+                  : undefined;
+            if (reason) {
+              masked++;
+              changed = true;
+              if (firstMasked === -1) firstMasked = index;
+              return {
+                ...block,
+                content: `[… earlier read_file of ${readInfo.path} superseded (${reason}; ${output.length} chars freed) …]`,
+              };
+            }
+          }
+        }
+        const threshold = preserveErrors && isErr ? minChars * 3 : minChars;
+        if (output.length <= threshold) return block;
         const headKeep = keepEnds;
         const tailKeep = preserveErrors && isErr ? Math.max(keepEnds, 400) : keepEnds;
         const omitted = output.length - headKeep - tailKeep;

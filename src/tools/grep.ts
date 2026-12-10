@@ -18,9 +18,10 @@ export const grepTool: Tool = {
     name: "grep",
     description:
       "Search the contents of files with a regular expression (JavaScript syntax). Returns matching lines as " +
-      "path:line: text. Searches the whole project by default, skipping .git, node_modules and files git " +
-      "ignores, unless path points into them (node_modules/pkg). Use it to find where something is defined " +
-      "or used before reading files; read_file can then start at the line number it gives.",
+      "path:line: text (and with context > 0, surrounding lines as path-line- text). Searches the whole project " +
+      "by default, skipping .git, node_modules and files git ignores, unless path points into them " +
+      "(node_modules/pkg). Use it to find where something is defined or used before reading files; read_file " +
+      "can then start at the line number it gives.",
     input_schema: {
       type: "object",
       properties: {
@@ -31,22 +32,32 @@ export const grepTool: Tool = {
           description: "Only search files matching this glob, e.g. *.py (any directory) or src/**/*.ts",
         },
         ignore_case: { type: "boolean", description: "Match regardless of case (default false)" },
+        context: {
+          type: "integer",
+          description: "Lines of surrounding context to show before and after each match (0-10, default 0)",
+        },
       },
       required: ["pattern"],
       additionalProperties: false,
     },
   },
   kind: "read",
-  describe: ({ pattern, path, include }) =>
-    [String(pattern), path && `in ${path}`, include && `(${include})`].filter(Boolean).join(" "),
+  describe: ({ pattern, path, include, context }) =>
+    [String(pattern), path && `in ${path}`, include && `(${include})`, typeof context === "number" && context > 0 && `-C ${context}`]
+      .filter(Boolean)
+      .join(" "),
 
   async run(input, { cwd, dirs, hidden, signal }) {
-    const { pattern, path = ".", include, ignore_case } = input as {
+    const { pattern, path = ".", include, ignore_case, context = 0 } = input as {
       pattern: string;
       path?: string;
       include?: string;
       ignore_case?: boolean;
+      context?: number;
     };
+    if (!Number.isInteger(context) || context < 0 || context > 10) {
+      throw new Error("context must be an integer between 0 and 10.");
+    }
     const flags = ignore_case ? "i" : "";
     try {
       new RegExp(pattern, flags);
@@ -58,7 +69,7 @@ export const grepTool: Tool = {
     const wanted = include ? files.filter(includes(include, cwd, base)) : files;
     // Reading is what takes the time, so grep reads so many files at most: the first, by name.
     const searched = await firstVisible(cwd, wanted, searchLimits.files, hidden, dirs);
-    const { shown, total } = await search({ files: searched.files, cwd, pattern, flags }, signal);
+    const { shown, shownMatches, total } = await search({ files: searched.files, cwd, pattern, flags, context }, signal);
 
     // Say when files went unsearched, so that what wasn't found isn't taken as absent.
     const unsearched = capped
@@ -66,7 +77,7 @@ export const grepTool: Tool = {
       : searched.total > searched.files.length && `the first ${searched.files.length} of ${searched.total} files`;
     const walked = walkedNote(gitTimedOut);
     if (total === 0) return (unsearched ? `No matches in ${unsearched}. Narrow the search with path or include.` : "No matches.") + walked;
-    const notes = [total > shown.length && `Showed ${shown.length} of ${total} matches.`, unsearched && `Searched only ${unsearched}.`];
+    const notes = [total > shownMatches && `Showed ${shownMatches} of ${total} matches.`, unsearched && `Searched only ${unsearched}.`];
     if (notes.some(Boolean)) shown.push(`\n(${notes.filter(Boolean).join(" ")} Narrow the search with path or include.)`);
     return shown.join("\n") + walked;
   },

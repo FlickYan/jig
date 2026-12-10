@@ -1,15 +1,21 @@
-// Scientific data inspectors for read_file (M34): parses NumPy .npy/.npz headers and summarises
-// paginated .csv/.tsv tables with zero external dependencies and bounded memory.
+// Scientific data inspectors for read_file (M34, M39): parses NumPy .npy/.npz headers, Apache Parquet
+// Thrift Compact footers, bounded streaming .gz text/binary previews, and paginated .csv/.tsv/.jsonl
+// table summaries with zero external dependencies and bounded memory.
 
+import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import { extname } from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { createGunzip, inflateRawSync } from "node:zlib";
 
 const NPY_MAGIC = Buffer.from([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59]); // \x93NUMPY
+const PARQUET_MAGIC = Buffer.from("PAR1", "ascii");
 const ZIP_EOCD_SIG = 0x06054b50;
 const ZIP_CEN_SIG = 0x02014b50;
 const ZIP_LOC_SIG = 0x04034b50;
 const MAX_NPY_READ = 65_536; // 64 KiB cap: inspect header + sample values without loading GB arrays
+const MAX_PARQUET_FOOTER = 4 * 1024 * 1024; // 4 MiB footer ceiling
+const MAX_GZ_PREVIEW_BYTES = 65_536; // stream at most 64 KiB decompressed from arbitrarily large .gz files
+const MAX_GZ_PREVIEW_LINES = 40;
 const MAX_NPZ_MEMBERS = 40;
 const MAX_NPZ_INFLATE_BYTES = 16_384; // only decompress enough of each .npz entry to read its .npy header
 
@@ -261,9 +267,382 @@ async function inspectNpz(file: string, displayPath: string, fileSize: number): 
   return lines.join("\n");
 }
 
+const PARQUET_TYPES = ["BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"];
+const PARQUET_CONVERTED: Record<number, string> = {
+  0: "UTF8",
+  1: "MAP",
+  3: "LIST",
+  5: "DECIMAL",
+  6: "DATE",
+  7: "TIME_MILLIS",
+  8: "TIME_MICROS",
+  9: "TIMESTAMP_MILLIS",
+  10: "TIMESTAMP_MICROS",
+  11: "UINT_8",
+  12: "UINT_16",
+  13: "UINT_32",
+  14: "UINT_64",
+  15: "INT_8",
+  16: "INT_16",
+  17: "INT_32",
+  18: "INT_64",
+  19: "JSON",
+  20: "BSON",
+};
+const PARQUET_CODECS = ["UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"];
+
+/** Minimal, bounds-checked Apache Thrift Compact Protocol reader for Parquet FileMetaData footers. */
+class ThriftCompactReader {
+  private readonly buf: Buffer;
+  private pos = 0;
+
+  constructor(buf: Buffer) {
+    this.buf = buf;
+  }
+
+  private readByte(): number {
+    if (this.pos >= this.buf.length) throw new RangeError("unexpected EOF in Parquet footer");
+    return this.buf[this.pos++];
+  }
+
+  readVarint(): bigint {
+    let result = 0n;
+    let shift = 0n;
+    for (let i = 0; i < 10; i++) {
+      const b = this.readByte();
+      result |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return result;
+      shift += 7n;
+    }
+    throw new RangeError("varint overflow");
+  }
+
+  readZigZag(): bigint {
+    const n = this.readVarint();
+    return (n >> 1n) ^ -(n & 1n);
+  }
+
+  readString(): string {
+    const len = Number(this.readVarint());
+    if (len < 0 || this.pos + len > this.buf.length) throw new RangeError("invalid string length");
+    const out = this.buf.subarray(this.pos, this.pos + len).toString("utf8");
+    this.pos += len;
+    return out;
+  }
+
+  readListHeader(): { elemType: number; size: number } {
+    const b = this.readByte();
+    const elemType = b & 0x0f;
+    let size = (b >> 4) & 0x0f;
+    if (size === 15) size = Number(this.readVarint());
+    return { elemType, size };
+  }
+
+  readFields(onField: (fieldId: number, type: number) => boolean): void {
+    let lastId = 0;
+    for (;;) {
+      const b = this.readByte();
+      if (b === 0) return;
+      const type = b & 0x0f;
+      const delta = (b >> 4) & 0x0f;
+      const fieldId = delta !== 0 ? lastId + delta : Number(this.readZigZag());
+      lastId = fieldId;
+      if (!onField(fieldId, type)) this.skip(type);
+    }
+  }
+
+  skip(type: number): void {
+    switch (type) {
+      case 1:
+      case 2:
+        return; // inline bool
+      case 3:
+        this.readByte();
+        return;
+      case 4:
+      case 5:
+      case 6:
+        this.readVarint();
+        return;
+      case 7:
+        if (this.pos + 8 > this.buf.length) throw new RangeError("EOF skipping double");
+        this.pos += 8;
+        return;
+      case 8: {
+        const len = Number(this.readVarint());
+        if (len < 0 || this.pos + len > this.buf.length) throw new RangeError("EOF skipping binary");
+        this.pos += len;
+        return;
+      }
+      case 9:
+      case 10: {
+        const { elemType, size } = this.readListHeader();
+        for (let i = 0; i < size; i++) this.skip(elemType);
+        return;
+      }
+      case 11: {
+        const size = Number(this.readVarint());
+        if (size === 0) return;
+        const types = this.readByte();
+        const kType = (types >> 4) & 0x0f;
+        const vType = types & 0x0f;
+        for (let i = 0; i < size; i++) {
+          this.skip(kType);
+          this.skip(vType);
+        }
+        return;
+      }
+      case 12:
+        this.readFields(() => false);
+        return;
+      case 13:
+        if (this.pos + 16 > this.buf.length) throw new RangeError("EOF skipping uuid");
+        this.pos += 16;
+        return;
+      default:
+        throw new RangeError(`unknown Thrift compact type ${type}`);
+    }
+  }
+}
+
+export interface ParquetMetadata {
+  version: number;
+  numRows: bigint;
+  rowGroups: number;
+  columns: { name: string; type: string; converted?: string }[];
+  codec?: string;
+  createdBy?: string;
+}
+
+/** Parses an Apache Parquet Thrift Compact FileMetaData footer buffer. */
+export function parseParquetFooter(footer: Buffer): ParquetMetadata | undefined {
+  try {
+    const r = new ThriftCompactReader(footer);
+    let version = 1;
+    let numRows = 0n;
+    let rowGroups = 0;
+    let codec: string | undefined;
+    let createdBy: string | undefined;
+    const columns: { name: string; type: string; converted?: string }[] = [];
+
+    r.readFields((fieldId, type) => {
+      if (fieldId === 1 && type === 5) {
+        version = Number(r.readZigZag());
+        return true;
+      }
+      if (fieldId === 2 && type === 9) {
+        const { size } = r.readListHeader();
+        for (let i = 0; i < size; i++) {
+          let name = "";
+          let physType: number | undefined;
+          let numChildren: number | undefined;
+          let converted: number | undefined;
+          r.readFields((fid, ftype) => {
+            if (fid === 1 && ftype === 5) {
+              physType = Number(r.readZigZag());
+              return true;
+            }
+            if (fid === 4 && ftype === 8) {
+              name = r.readString();
+              return true;
+            }
+            if (fid === 5 && ftype === 5) {
+              numChildren = Number(r.readZigZag());
+              return true;
+            }
+            if (fid === 6 && ftype === 5) {
+              converted = Number(r.readZigZag());
+              return true;
+            }
+            return false;
+          });
+          // Leaf columns have a physical type and no children.
+          if (numChildren === undefined && physType !== undefined) {
+            columns.push({
+              name,
+              type: PARQUET_TYPES[physType] ?? `TYPE_${physType}`,
+              ...(converted !== undefined && PARQUET_CONVERTED[converted] ? { converted: PARQUET_CONVERTED[converted] } : {}),
+            });
+          }
+        }
+        return true;
+      }
+      if (fieldId === 3 && type === 6) {
+        numRows = r.readZigZag();
+        return true;
+      }
+      if (fieldId === 4 && type === 9) {
+        const { size } = r.readListHeader();
+        rowGroups = size;
+        for (let i = 0; i < size; i++) {
+          r.readFields((rgField, rgType) => {
+            if (rgField === 1 && rgType === 9 && codec === undefined) {
+              const cols = r.readListHeader();
+              for (let c = 0; c < cols.size; c++) {
+                r.readFields((ccField, ccType) => {
+                  if (ccField === 3 && ccType === 12 && codec === undefined) {
+                    r.readFields((mField, mType) => {
+                      if (mField === 4 && mType === 5) {
+                        const id = Number(r.readZigZag());
+                        codec = PARQUET_CODECS[id];
+                        return true;
+                      }
+                      return false;
+                    });
+                    return true;
+                  }
+                  return false;
+                });
+              }
+              return true;
+            }
+            return false;
+          });
+        }
+        return true;
+      }
+      if (fieldId === 6 && type === 8) {
+        createdBy = r.readString();
+        return true;
+      }
+      return false;
+    });
+    return { version, numRows, rowGroups, columns, ...(codec && { codec }), ...(createdBy && { createdBy }) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function inspectParquet(file: string, displayPath: string, fileSize: number): Promise<string | undefined> {
+  if (fileSize < 12) return undefined;
+  const handle = await open(file);
+  try {
+    const head = Buffer.alloc(4);
+    const tail = Buffer.alloc(8);
+    const h = await handle.read(head, 0, 4, 0);
+    const t = await handle.read(tail, 0, 8, fileSize - 8);
+    if (h.bytesRead < 4 || t.bytesRead < 8) return undefined;
+    if (!head.equals(PARQUET_MAGIC) || !tail.subarray(4, 8).equals(PARQUET_MAGIC)) return undefined;
+    const footerLen = tail.readUInt32LE(0);
+    if (footerLen === 0 || footerLen > MAX_PARQUET_FOOTER || footerLen + 12 > fileSize) return undefined;
+    const footer = Buffer.alloc(footerLen);
+    const got = await handle.read(footer, 0, footerLen, fileSize - 8 - footerLen);
+    if (got.bytesRead < footerLen) return undefined;
+    const meta = parseParquetFooter(footer);
+    if (!meta) return undefined;
+    const rowsStr = meta.numRows <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(meta.numRows).toLocaleString("en-US") : meta.numRows.toString();
+    const shownCols = meta.columns.slice(0, 20).map((c) => `${c.name} (${c.converted ? `${c.type}/${c.converted}` : c.type})`);
+    const more = meta.columns.length > 20 ? `, +${meta.columns.length - 20} more` : "";
+    const lines = [
+      `[Parquet file: ${displayPath}]`,
+      `rows: ${rowsStr}  row_groups: ${meta.rowGroups}  columns: ${meta.columns.length}${meta.codec ? `  codec: ${meta.codec}` : ""}  size: ${formatBytes(fileSize)}`,
+      ...(shownCols.length ? [`schema: ${shownCols.join(", ")}${more}`] : []),
+      ...(meta.createdBy ? [`created_by: ${meta.createdBy.slice(0, 120)}`] : []),
+      "(Binary Parquet file inspected by read_file. Use python/bash with pyarrow/duckdb/pandas to query it.)",
+    ];
+    return lines.join("\n");
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Reads optional gzip FNAME header string (e.g. "records.csv" inside "records.csv.gz"). */
+function parseGzipName(header: Buffer): string | undefined {
+  if (header.length < 10 || header[0] !== 0x1f || header[1] !== 0x8b || header[2] !== 8) return undefined;
+  const flg = header[3];
+  let pos = 10;
+  if (flg & 0x04) {
+    if (pos + 2 > header.length) return undefined;
+    const xlen = header.readUInt16LE(pos);
+    pos += 2 + xlen;
+  }
+  if (flg & 0x08) {
+    const end = header.indexOf(0, pos);
+    if (end !== -1) return header.subarray(pos, end).toString("latin1");
+  }
+  return undefined;
+}
+
+async function inspectGzip(file: string, displayPath: string, fileSize: number): Promise<string | undefined> {
+  if (fileSize < 18) return undefined;
+  const handle = await open(file);
+  let innerName: string | undefined;
+  try {
+    const hdr = Buffer.alloc(Math.min(fileSize, 256));
+    const got = await handle.read(hdr, 0, hdr.length, 0);
+    if (got.bytesRead < 10 || hdr[0] !== 0x1f || hdr[1] !== 0x8b || hdr[2] !== 8) return undefined;
+    innerName = parseGzipName(hdr.subarray(0, got.bytesRead));
+  } finally {
+    await handle.close();
+  }
+
+  const { buf, truncated } = await new Promise<{ buf: Buffer; truncated: boolean }>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let cut = false;
+    let settled = false;
+    const src = createReadStream(file);
+    const gunzip = createGunzip();
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      src.destroy();
+      gunzip.destroy();
+      if (err) reject(err);
+      else resolve({ buf: Buffer.concat(chunks), truncated: cut });
+    };
+    gunzip.on("data", (chunk: Buffer) => {
+      const remaining = MAX_GZ_PREVIEW_BYTES - total;
+      if (chunk.length >= remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        total += remaining;
+        cut = true;
+        finish();
+        return;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+    });
+    gunzip.on("end", () => finish());
+    gunzip.on("error", (err) => finish(cut ? undefined : err));
+    src.on("error", (err) => finish(cut ? undefined : err));
+    src.pipe(gunzip);
+  }).catch(() => ({ buf: Buffer.alloc(0), truncated: false }));
+
+  if (buf.length === 0) return undefined;
+  const label = innerName ? `${displayPath} -> ${innerName}` : displayPath;
+  const isTarGz = displayPath.toLowerCase().endsWith(".tar.gz") || displayPath.toLowerCase().endsWith(".tgz");
+  if (isTarGz || buf.subarray(0, 8192).includes(0)) {
+    const hint = isTarGz ? "Use tar -tzf in bash to list archive contents." : "Use gzip -dc / python gzip in bash to inspect it.";
+    return `[Gzip binary file: ${label}]\ncompressed: ${formatBytes(fileSize)}  decompressed preview: binary (${truncated ? `>${formatBytes(buf.length)}` : formatBytes(buf.length)})\n(${hint})`;
+  }
+
+  // Drop any incomplete trailing UTF-8 sequence when truncated at the 64 KiB boundary.
+  let safeEnd = buf.length;
+  if (truncated) {
+    let i = buf.length - 1;
+    while (i >= Math.max(0, buf.length - 4) && (buf[i] & 0xc0) === 0x80) i--;
+    if (i >= 0 && buf[i] >= 0xc0) safeEnd = i;
+  }
+  const text = buf.subarray(0, safeEnd).toString("utf8");
+  const allLines = text.split("\n");
+  if (allLines.at(-1) === "") allLines.pop();
+  const shown = allLines.slice(0, MAX_GZ_PREVIEW_LINES);
+  const numbered = shown.map((line, idx) => `${String(idx + 1).padStart(6)}\t${line.endsWith("\r") ? line.slice(0, -1) : line}`);
+  const countDesc = truncated ? `first ${shown.length} lines of >${allLines.length} (preview capped at ${formatBytes(MAX_GZ_PREVIEW_BYTES)})` : `${shown.length} of ${allLines.length} lines`;
+  const innerPath = innerName || displayPath.slice(0, -3);
+  const tableNote = tabularSummaryNote(innerPath, numbered.join("\n"), allLines.length, !truncated);
+  return [
+    `[Gzip text preview: ${label}] (compressed ${formatBytes(fileSize)}, ${countDesc})`,
+    ...numbered,
+    ...(tableNote ? [tableNote] : []),
+    "(Gzip-compressed file previewed by read_file. Use gzip -dc / python gzip in bash to process the full stream.)",
+  ].join("\n");
+}
+
 /**
- * Inspects scientific binary data files (.npy / .npz) when read_file encounters them instead of failing
- * with "looks like a binary file". Returns undefined for non-matching files.
+ * Inspects scientific binary data files (.npy / .npz / .parquet / .gz) when read_file encounters them
+ * instead of failing with "looks like a binary file". Returns undefined for non-matching files.
  */
 export async function inspectBinaryDataFile(file: string, displayPath: string, fileSize: number): Promise<string | undefined> {
   const ext = extname(displayPath).toLowerCase();
@@ -280,6 +659,12 @@ export async function inspectBinaryDataFile(file: string, displayPath: string, f
   }
   if (ext === ".npz") {
     return inspectNpz(file, displayPath, fileSize);
+  }
+  if (ext === ".parquet") {
+    return inspectParquet(file, displayPath, fileSize);
+  }
+  if (ext === ".gz" || ext === ".tgz") {
+    return inspectGzip(file, displayPath, fileSize);
   }
   return undefined;
 }

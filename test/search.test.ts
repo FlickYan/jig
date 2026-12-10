@@ -381,6 +381,47 @@ describe("grep's limits", () => {
     assert.equal(r3, "a.ts:1: foo", "negative lookahead against whitespace must still match line-end foo");
     assert.equal(r4, "a.ts:3: baz_target_123\nb.ts:1: alpha_unique_symbol");
   });
+
+  it("supports grep context lines (-C), merges overlapping windows, and preserves UTF-8/escape accuracy in jump-to-match (M39)", async () => {
+    const ctx = await project(false, {
+      "sample.ts": [
+        "line 1",
+        "line 2",
+        "match_alpha_1",
+        "line 4",
+        "match_alpha_2",
+        "line 6",
+        "line 7",
+        "line 8",
+        "line 9",
+        "match_alpha_3",
+        "line 11",
+      ].join("\n") + "\n",
+      "utf8.ts": "你好世界\n\tindented_target_ok\r\nUPPER_TARGET_OK\n",
+    });
+
+    const withCtx = await grepTool.run({ pattern: "match_alpha_\\d", path: "sample.ts", context: 1 }, ctx);
+    assert.equal(
+      withCtx,
+      [
+        "sample.ts-2- line 2",
+        "sample.ts:3: match_alpha_1",
+        "sample.ts-4- line 4",
+        "sample.ts:5: match_alpha_2",
+        "sample.ts-6- line 6",
+        "--",
+        "sample.ts-9- line 9",
+        "sample.ts:10: match_alpha_3",
+        "sample.ts-11- line 11",
+      ].join("\n"),
+    );
+
+    // Tab escape must not be mistaken for literal 't', and case-insensitive jump must find mixed case after UTF-8 lines.
+    assert.equal(await grepTool.run({ pattern: "\\tindented_target_ok", path: "utf8.ts" }, ctx), "utf8.ts:2: \tindented_target_ok");
+    assert.equal(await grepTool.run({ pattern: "upper_target_ok", path: "utf8.ts", ignore_case: true }, ctx), "utf8.ts:3: UPPER_TARGET_OK");
+    await assert.rejects(grepTool.run({ pattern: "line", context: -1 }, ctx), /between 0 and 10/);
+    await assert.rejects(grepTool.run({ pattern: "line", context: 11 }, ctx), /between 0 and 10/);
+  });
 });
 
 describe("glob", () => {

@@ -9,7 +9,7 @@ import { subagentPrompt, systemPrompt } from "../src/prompt.ts";
 import { lockedGitPaths, type Sandbox, sharedPlaces } from "../src/sandbox.ts";
 import type { Mechanism } from "../src/stats.ts";
 import { bashTool, exitSignalNote, noTestsNote, OutputFiles, runCommand } from "../src/tools/bash.ts";
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import { editTool } from "../src/tools/edit.ts";
 import { checkInput, MAX_OUTPUT_CHARS, parseToolList, selectTools, TOOLS, truncate, type ToolContext } from "../src/tools/index.ts";
 import { readTool } from "../src/tools/read.ts";
@@ -1446,5 +1446,73 @@ describe("scientific data previews and OS signal diagnostics (M34)", () => {
     const aIdx = ov.text.indexOf("a/index.ts");
     const leafIdx = ov.text.indexOf("a/b/unique_leaf.ts");
     assert.ok(rootIdx >= 0 && rootIdx < aIdx && aIdx < leafIdx, "shallowest files listed before deeper files");
+  });
+
+  it("supports edit_file replace_all and inspects .parquet and .gz files via read_file (M39)", async () => {
+    // 1. edit_file replace_all (LF + CRLF preservation + single-match default)
+    await writeFile(join(cwd, "rename.ts"), "const oldName = 1;\r\nconsole.log(oldName);\r\nexport { oldName };\r\n");
+    await assert.rejects(
+      editTool.run({ path: "rename.ts", old_string: "oldName", new_string: "newName" }, ctx),
+      /occurs 3 times/,
+    );
+    const replaced = await editTool.run(
+      { path: "rename.ts", old_string: "oldName", new_string: "newName", replace_all: true },
+      ctx,
+    );
+    assert.match(replaced, /replaced 3 occurrences/);
+    assert.equal(await readFile(join(cwd, "rename.ts"), "utf8"), "const newName = 1;\r\nconsole.log(newName);\r\nexport { newName };\r\n");
+
+    // 2. Minimal valid Parquet file with Thrift Compact FileMetaData footer
+    const varint = (n: bigint): number[] => {
+      const out: number[] = [];
+      let v = n;
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return out;
+    };
+    const zigzag = (n: bigint): number[] => varint((n << 1n) ^ (n >> 63n));
+    const strField = (delta: number, s: string): number[] => {
+      const b = Buffer.from(s, "utf8");
+      return [(delta << 4) | 8, ...varint(BigInt(b.length)), ...b];
+    };
+    const schemaRoot = [...strField(4, "schema"), (1 << 4) | 5, ...zigzag(2n), 0];
+    const colId = [(1 << 4) | 5, ...zigzag(2n), ...strField(3, "id"), 0]; // INT64
+    const colLabel = [(1 << 4) | 5, ...zigzag(6n), ...strField(3, "label"), (2 << 4) | 5, ...zigzag(0n), 0]; // BYTE_ARRAY / UTF8
+    const colMeta = [(4 << 4) | 5, ...zigzag(1n), 0]; // codec=1 (SNAPPY)
+    const colChunk = [(3 << 4) | 12, ...colMeta, 0];
+    const rowGroup = [(1 << 4) | 9, (1 << 4) | 12, ...colChunk, 0];
+    const footer = Buffer.from([
+      (1 << 4) | 5, ...zigzag(2n), // field 1: version = 2
+      (1 << 4) | 9, (3 << 4) | 12, ...schemaRoot, ...colId, ...colLabel, // field 2: schema (3 elements)
+      (1 << 4) | 6, ...zigzag(125000n), // field 3: num_rows = 125000
+      (1 << 4) | 9, (1 << 4) | 12, ...rowGroup, // field 4: row_groups (1)
+      ...strField(2, "parquet-cpp-arrow version 15.0"), // field 6: created_by
+      0,
+    ]);
+    const footerLen = Buffer.alloc(4);
+    footerLen.writeUInt32LE(footer.length, 0);
+    const parquet = Buffer.concat([Buffer.from("PAR1"), footer, footerLen, Buffer.from("PAR1")]);
+    await writeFile(join(cwd, "metrics.parquet"), parquet);
+    const pqOut = await read("metrics.parquet");
+    assert.match(pqOut, /\[Parquet file: metrics\.parquet\]/);
+    assert.match(pqOut, /rows: 125,000\s+row_groups: 1\s+columns: 2\s+codec: SNAPPY/);
+    assert.match(pqOut, /schema: id \(INT64\), label \(BYTE_ARRAY\/UTF8\)/);
+    assert.match(pqOut, /created_by: parquet-cpp-arrow/);
+
+    // 3. Gzipped CSV text preview (bounded streaming + table summary) and binary .tar.gz summary
+    const csvRows = ["id,score,label", ...Array.from({ length: 60 }, (_, i) => `${i},${(i * 1.5).toFixed(1)},item_${i}`)].join("\n") + "\n";
+    await writeFile(join(cwd, "scores.csv.gz"), gzipSync(Buffer.from(csvRows, "utf8")));
+    const gzOut = await read("scores.csv.gz");
+    assert.match(gzOut, /\[Gzip text preview: scores\.csv\.gz\]/);
+    assert.match(gzOut, /\s+1\tid,score,label/);
+    assert.match(gzOut, /Table summary: 3 columns \[id:num, score:num, label\]/);
+
+    await writeFile(join(cwd, "bundle.tar.gz"), gzipSync(Buffer.concat([Buffer.from("ustar"), Buffer.alloc(64, 0)])));
+    const tgzOut = await read("bundle.tar.gz");
+    assert.match(tgzOut, /\[Gzip binary file: bundle\.tar\.gz\]/);
+    assert.match(tgzOut, /tar -tzf/);
   });
 });

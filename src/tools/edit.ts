@@ -15,30 +15,33 @@ export const editTool: Tool = {
   definition: {
     name: "edit_file",
     description:
-      "Replace text in a file. old_string must match the file's current content exactly, including " +
+      "Replace text in a file. By default old_string must match the file's current content exactly, including " +
       "whitespace and indentation, and must occur exactly once: include enough surrounding lines to make it " +
-      "unique. Don't include the line-number prefixes from read_file. Read the file before editing it.",
+      "unique. Set replace_all=true to replace every occurrence (e.g. renaming an identifier across the file). " +
+      "Don't include the line-number prefixes from read_file. Read the file before editing it.",
     input_schema: {
       type: "object",
       properties: {
         path: { type: "string", description: "Path to the file, relative to the working directory" },
         old_string: { type: "string", description: "The exact text to replace" },
         new_string: { type: "string", description: "The text to replace it with" },
+        replace_all: { type: "boolean", description: "Replace all occurrences of old_string in the file (default false)" },
       },
       required: ["path", "old_string", "new_string"],
       additionalProperties: false,
     },
   },
   kind: "edit",
-  describe: ({ path, old_string, new_string }) =>
-    [String(path), ...prefixLines(String(old_string), "- "), ...prefixLines(String(new_string), "+ ")].join("\n"),
+  describe: ({ path, old_string, new_string, replace_all }) =>
+    [`${String(path)}${replace_all ? " (replace_all)" : ""}`, ...prefixLines(String(old_string), "- "), ...prefixLines(String(new_string), "+ ")].join("\n"),
 
   async run(input, ctx) {
     const { cwd, versions, dirs, hidden, gitLocked } = ctx;
-    const { path, old_string: oldText, new_string: newText } = input as {
+    const { path, old_string: oldText, new_string: newText, replace_all: replaceAll = false } = input as {
       path: string;
       old_string: string;
       new_string: string;
+      replace_all?: boolean;
     };
     if (oldText === "") {
       throw new Error("old_string is empty. Use write_file to create a file, or include a nearby line in old_string.");
@@ -54,19 +57,50 @@ export const editTool: Tool = {
     // The model writes \n line endings. In a file that uses \r\n, match in either style, and always write
     // new lines the file's way (a one-line old_string matches as-is, but its replacement can add lines).
     const crlf = usesCRLF(text);
-    const search = crlf && !text.includes(oldText) ? toCRLF(oldText) : oldText;
+    let search = oldText;
+    let firstAt = text.indexOf(search);
+    if (firstAt === -1 && crlf) {
+      const crlfSearch = toCRLF(oldText);
+      if (crlfSearch !== oldText) {
+        search = crlfSearch;
+        firstAt = text.indexOf(search);
+      }
+    }
     const replacement = crlf ? toCRLF(newText) : newText;
 
-    const count = countOccurrences(text, search);
-    const loose = count === 0 && ctx.tolerantEdits ? looseMatch(text, search) : undefined;
-    if (count === 0 && !loose) throw new Error(explainMissing(path, text, oldText));
-    if (count > 1) {
+    if (replaceAll) {
+      if (firstAt === -1) throw new Error(explainMissing(path, text, oldText));
+      const check = ctx.checkWrites ? await checkChange(file, path, text, ctx) : undefined;
+      const parts: string[] = [];
+      let cursor = 0;
+      let count = 0;
+      for (let idx = firstAt; idx !== -1; idx = text.indexOf(search, cursor)) {
+        parts.push(text.slice(cursor, idx), replacement);
+        cursor = idx + search.length;
+        count++;
+      }
+      parts.push(text.slice(cursor));
+      const edited = parts.join("");
+      await writeFile(file, edited);
+      await versions.record(file);
+      const done =
+        count === 1
+          ? `Edited ${path}: replaced ${lineCount(oldText)} at line ${lineAt(text, firstAt)} with ${lineCount(newText)}.`
+          : `Edited ${path}: replaced ${count} occurrences of ${lineCount(oldText)} with ${lineCount(newText)}.`;
+      return check ? done + (await check(edited)) : done;
+    }
+
+    const secondAt = firstAt === -1 ? -1 : text.indexOf(search, firstAt + 1);
+    const loose = firstAt === -1 && ctx.tolerantEdits ? looseMatch(text, search) : undefined;
+    if (firstAt === -1 && !loose) throw new Error(explainMissing(path, text, oldText));
+    if (secondAt !== -1) {
+      const count = countOccurrences(text, search);
       throw new Error(
         `old_string occurs ${count} times in ${path} (starting at ${listLines(matchLines(text, search))}), ` +
           "but must occur exactly once. Include more surrounding lines to make it unique.",
       );
     }
-    const at = loose?.at ?? text.indexOf(search);
+    const at = loose?.at ?? firstAt;
     // With --check-writes, the file is checked as it is now, and again once written (see write-check.ts).
     const check = ctx.checkWrites ? await checkChange(file, path, text, ctx) : undefined;
     // Splice instead of text.replace(), which would expand patterns like $& and $1 in new_string.

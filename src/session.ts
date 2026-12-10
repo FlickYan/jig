@@ -1,6 +1,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { projectDir } from "./paths.ts";
 
 type MessageParam = Anthropic.Beta.BetaMessageParam;
@@ -98,19 +99,50 @@ export class SessionFile {
   /**
    * The first thing the user asked in a session, for listing sessions and as `jig review`'s task: without the
    * notes and the files jig put before it, where the session says what the request was (see Entry).
+   * Streams the file in 16 KiB chunks so listing hundreds of multi-megabyte sessions stops at the first
+   * user line instead of reading every full session into memory.
    */
   static firstRequest(path: string): string {
-    for (const line of readFileSync(path, "utf8").split("\n")) {
+    const CHUNK = 16_384;
+    const fd = openSync(path, "r");
+    const buf = Buffer.allocUnsafe(CHUNK);
+    const decoder = new StringDecoder("utf8");
+    let carry = "";
+    const inspect = (line: string): string | undefined => {
       // Only a line that may hold a user's message is parsed, and checked as an entry: the start records the
       // tools, an MCP server's schemas among them, which can hold these words too.
-      if (!line.includes('"role":"user"')) continue;
+      if (!line.includes('"role":"user"')) return undefined;
       let entry: Entry;
       try {
         entry = JSON.parse(line);
       } catch {
-        continue; // cut off by a crash mid-write, as in load
+        return undefined; // cut off by a crash mid-write, as in load
       }
-      if (entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string") return entry.request ?? entry.message.content;
+      if (entry.type === "message" && entry.message.role === "user" && typeof entry.message.content === "string") {
+        return entry.request ?? entry.message.content;
+      }
+      return undefined;
+    };
+    try {
+      for (;;) {
+        const bytesRead = readSync(fd, buf, 0, CHUNK, null);
+        if (bytesRead === 0) break;
+        const text = carry + decoder.write(buf.subarray(0, bytesRead));
+        let start = 0;
+        for (let nl = text.indexOf("\n"); nl !== -1; nl = text.indexOf("\n", start)) {
+          const found = inspect(text.slice(start, nl));
+          if (found !== undefined) return found;
+          start = nl + 1;
+        }
+        carry = text.slice(start);
+      }
+      const tail = carry + decoder.end();
+      if (tail) {
+        const found = inspect(tail);
+        if (found !== undefined) return found;
+      }
+    } finally {
+      closeSync(fd);
     }
     return "";
   }
