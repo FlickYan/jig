@@ -347,6 +347,7 @@ describe("--events", () => {
       child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
       child.stdout.pause();
       let stderr = "";
+      const stderrEnded = new Promise<void>((done) => child.stderr.once("end", done));
       child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
       // Exited, not closed: its stdout isn't closed while the reader leaves it unread.
       const exited = new Promise((done) => child.on("exit", (code, signal) => done(code ?? signal)));
@@ -357,6 +358,7 @@ describe("--events", () => {
       assert.equal(await exited, 143, stderr);
       const took = Date.now() - killed;
       assert.ok(took >= 4_500 && took < 10_000, `exited ${took} ms after SIGTERM`);
+      await stderrEnded;
       const [, held] = stderr.match(/The --events reader took nothing for 5 s: (\d+) events? (weren't|wasn't) written\./) ?? [];
       assert.ok(held, stderr);
       // What did arrive: the first lines whole and in order, then perhaps part of the next.
@@ -400,6 +402,7 @@ describe("--events", () => {
     const deadline = setTimeout(() => child.kill("SIGKILL"), 40_000);
     try {
       let stderr = "";
+      const stderrEnded = new Promise<void>((done) => child.stderr.once("end", done));
       child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
       const exited = new Promise((done) => child.on("exit", (code, signal) => done(code ?? signal)));
       await Promise.race([started, exited]);
@@ -409,6 +412,7 @@ describe("--events", () => {
       const took = Date.now() - sent;
       assert.ok(killed && killed - sent < 2_000, `the command was killed ${killed ? `${killed - sent} ms` : "never"} after SIGTERM, jig exiting ${took} ms after it`);
       assert.ok(took >= 19_500 && took < 26_000, `exited ${took} ms after SIGTERM`);
+      await stderrEnded;
       assert.match(stderr, /The --events reader didn't take them all in the 20 s jig gives it after a signal: \d+ events? (weren't|wasn't) written\./);
     } finally {
       clearTimeout(deadline);
@@ -441,6 +445,7 @@ describe("--events", () => {
       try {
         child.stdout.pause(); // the reader takes nothing
         let stderr = "";
+        const stderrEnded = new Promise<void>((done) => child.stderr.once("end", done));
         child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
         const exited = new Promise((done) => child.on("exit", (code, signal) => done(code ?? signal)));
         await Promise.race([second, exited]);
@@ -452,6 +457,7 @@ describe("--events", () => {
         assert.equal(await exited, 130, stderr);
         const took = Date.now() - sent;
         assert.ok(took >= 4_500, `exited ${took} ms after the first Ctrl+C`);
+        await stderrEnded;
         assert.match(stderr, /The --events reader took nothing for 5 s: \d+ events? (weren't|wasn't) written\./);
       } finally {
         clearTimeout(deadline);

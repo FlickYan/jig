@@ -1367,6 +1367,16 @@ describe("cost budget hard stop and prompt cache telemetry (M35)", () => {
     const log: string[] = [];
     let inflightReads = 0;
     let maxParallelReads = 0;
+    // Deterministic synchronization barrier per pair: only resolves once BOTH reads in the pair are in-flight.
+    const barriers = new Map<string, { arrived: number; release: () => void; wait: Promise<void> }>();
+    const pairOf = (tag: string) => (tag === "r1" || tag === "r2" ? "first" : "second");
+    for (const pair of ["first", "second"]) {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      barriers.set(pair, { arrived: 0, release, wait });
+    }
 
     const slowRead: Tool = {
       definition: {
@@ -1381,7 +1391,10 @@ describe("cost budget hard stop and prompt cache telemetry (M35)", () => {
         log.push(`start:${tag}`);
         inflightReads++;
         if (inflightReads > maxParallelReads) maxParallelReads = inflightReads;
-        await new Promise((r) => setTimeout(r, 35));
+        const barrier = barriers.get(pairOf(tag))!;
+        barrier.arrived++;
+        if (barrier.arrived === 2) barrier.release();
+        await barrier.wait;
         inflightReads--;
         log.push(`end:${tag}`);
         return `read:${tag}`;
