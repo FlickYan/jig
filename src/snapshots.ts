@@ -211,11 +211,12 @@ export class Snapshots {
   /** Snapshots copy the project's files, so refuse projects that would make them huge (big data files, say). */
   private checkSize(files: Buffer[]): void {
     let bytes = 0;
+    const prefix = Buffer.from(`${this.root}/`);
     // lstat, since git stores a symlink as the path it points to: a link to a big file outside the project
     // adds only that path, and a link that loops is no error.
     for (const path of files) {
       try {
-        bytes += lstatSync(inProject(this.root, path), { throwIfNoEntry: false })?.size ?? 0; // deleted since the last one
+        bytes += lstatSync(Buffer.concat([prefix, path]), { throwIfNoEntry: false })?.size ?? 0; // deleted since the last one
       } catch {
         // ENOTDIR: a file has replaced its directory, and lstat throws for that whatever throwIfNoEntry says
       }
@@ -291,9 +292,18 @@ function within(paths: Buffer[], path: Buffer): boolean {
   return paths.some((top) => path.subarray(0, top.length).equals(top) && (path.length === top.length || path[top.length] === SLASH));
 }
 
-/** Paths for git's standard input, a NUL after each. */
+/** Paths for git's standard input, a NUL after each (single buffer allocation). */
 function nul(paths: Buffer[]): Buffer {
-  return Buffer.concat(paths.flatMap((path) => [path, Buffer.alloc(1)]));
+  let total = 0;
+  for (const path of paths) total += path.length + 1;
+  const out = Buffer.allocUnsafe(total);
+  let offset = 0;
+  for (const path of paths) {
+    path.copy(out, offset);
+    offset += path.length;
+    out[offset++] = 0;
+  }
+  return out;
 }
 
 /** A path git listed, in the project, as bytes for the file system. */

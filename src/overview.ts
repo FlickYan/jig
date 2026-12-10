@@ -66,9 +66,10 @@ export async function overview(words: string, { cwd, dirs = [], hidden = [], ver
   if (list && withheld.includes("list")) {
     left.push("list");
   } else if (list) {
-    // Shallowest first, then by name as listed, so a cut keeps the project's layout. The list leaves out what
-    // the file tools hide, as glob does; the named files are checked one by one below.
-    const byDepth = files.map((file) => ({ file, depth: file.split("/").length })).sort((a, b) => a.depth - b.depth).map(({ file }) => file);
+    // Shallowest first, then by name as listed, so a cut keeps the project's layout. Bucket by slash count
+    // in O(N) without splitting every path string into an array. The list leaves out what the file tools
+    // hide, as glob does; the named files are checked one by one below.
+    const byDepth = orderByDepth(files);
     const { files: visible, total } = await firstVisible(cwd, byDepth, overviewLimits.files, hidden, dirs);
     const lines = await Promise.all(
       visible.map(async (file) => {
@@ -125,19 +126,42 @@ function mentions(words: string, cwd: string): string[] {
   return paths;
 }
 
+/** Orders paths shallowest first while preserving input order within each depth (O(N) bucket pass). */
+function orderByDepth(files: string[]): string[] {
+  const buckets: string[][] = [];
+  for (const file of files) {
+    let depth = 0;
+    for (let i = file.indexOf("/"); i !== -1; i = file.indexOf("/", i + 1)) depth++;
+    (buckets[depth] ??= []).push(file);
+  }
+  const ordered: string[] = [];
+  for (const bucket of buckets) {
+    if (bucket) for (const file of bucket) ordered.push(file);
+  }
+  return ordered;
+}
+
 /**
  * The listed files the `paths` name, in the order they first name them: a path that is a listed file's, or
- * the name of only one listed file.
+ * the name of only one listed file. Uses a sentinel (`null`) for duplicate basenames so monorepos with
+ * thousands of identical filenames (`index.ts`, `__init__.py`) stay O(N) with zero array copies.
  */
 function namedFiles(paths: string[], files: string[]): string[] {
+  if (!paths.length) return [];
   const listed = new Set(files);
-  const byName = new Map<string, string[]>();
-  for (const file of files) byName.set(basename(file), [...(byName.get(basename(file)) ?? []), file]);
+  const uniqueByName = new Map<string, string | null>();
+  for (const file of files) {
+    const name = basename(file);
+    uniqueByName.set(name, uniqueByName.has(name) ? null : file);
+  }
   const named = new Set<string>();
   for (const path of paths) {
-    const one = byName.get(path);
-    if (listed.has(path)) named.add(path);
-    else if (!path.includes("/") && one?.length === 1) named.add(one[0]);
+    if (listed.has(path)) {
+      named.add(path);
+    } else if (!path.includes("/")) {
+      const only = uniqueByName.get(path);
+      if (only) named.add(only);
+    }
   }
   return [...named];
 }

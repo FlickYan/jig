@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { context } from "../context.ts";
 import { assertVisible, hiddenTest, isInside, resolveInRoot, SAFE_GIT, withoutKeys } from "./util.ts";
 
 /** Directories that are never worth searching when nobody added them to git: walks and untracked files skip them. */
@@ -53,7 +54,7 @@ export async function listFiles(root: string, path = ".", dirs: string[] = [], h
   const shown = isInside(root, abs) ? relative(root, abs) : abs;
   if (info.isFile()) return { files: [shown], capped: false, gitTimedOut: false };
   const git = { timedOut: false };
-  const gitState = await gitDirState(abs, git, signal);
+  const gitState = hasGitContext(abs) ? await gitDirState(abs, git, signal) : "outside";
   const ignored = gitState === "ignored";
   let files = gitState === "tracked" ? await gitFiles(abs, git, signal) : null;
   let capped = false;
@@ -63,11 +64,12 @@ export async function listFiles(root: string, path = ".", dirs: string[] = [], h
     // repository (a home directory's) may ignore whole: their own node_modules and dist/ weren't asked for.
     const named = ignored && ![root, ...dirs].some((dir) => resolve(dir) === abs);
     // One more than the limit, to tell there are more.
-    files = await walk(abs, abs, [], searchLimits.files + 1, named ? GIT_ONLY : SKIP_DIRS);
+    files = await walk(abs, searchLimits.files + 1, named ? GIT_ONLY : SKIP_DIRS);
     capped = files.length > searchLimits.files;
-    files = files.slice(0, searchLimits.files);
+    if (capped) files = files.slice(0, searchLimits.files);
   }
-  return { files: files.map((file) => join(shown, file)).sort(), capped, gitTimedOut: git.timedOut };
+  const listed = shown ? files.map((file) => join(shown, file)) : files;
+  return { files: listed.sort(), capped, gitTimedOut: git.timedOut };
 }
 
 /**
@@ -133,7 +135,7 @@ async function gitFiles(dir: string, git: { timedOut: boolean }, signal?: AbortS
     // was never checked out, git lists the directory itself, as "./".
     else if (resolve(dir, file) !== dir) {
       const nested = join(dir, file);
-      for (const name of (await gitFiles(nested, git, signal)) ?? (await walk(nested, nested, [], Infinity))) files.push(join(file, name));
+      for (const name of (await gitFiles(nested, git, signal)) ?? (await walk(nested, Infinity))) files.push(join(file, name));
     }
   }
   return files;
@@ -179,13 +181,68 @@ function gitOptions(dir: string, signal?: AbortSignal) {
   return { cwd: dir, env: withoutKeys(), signal, timeout: searchLimits.seconds * 1000 };
 }
 
-/** The files under dir, relative to root, up to `limit` of them, leaving out the directories named in skip. */
-async function walk(root: string, dir: string, out: string[], limit: number, skip = SKIP_DIRS): Promise<string[]> {
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    if (out.length >= limit) break;
-    const abs = join(dir, entry.name);
-    if (entry.isDirectory() && !skip.has(entry.name) && !PSEUDO_FILESYSTEMS.has(abs)) await walk(root, abs, out, limit, skip);
-    else if (entry.isFile()) out.push(relative(root, abs)); // symlinks are skipped, so walks can't loop
+/**
+ * Fast O(depth) check for whether `dir` could possibly sit inside a git work tree: walks ancestors for a
+ * `.git` entry unless `GIT_DIR` or `GIT_WORK_TREE` is explicitly set in the environment. Outside any git
+ * repo, this skips spawning a doomed `git check-ignore` child process on every `listFiles` call.
+ */
+function hasGitContext(dir: string): boolean {
+  const env = context().env ?? process.env;
+  if (env.GIT_DIR || env.GIT_WORK_TREE) return true;
+  const climb = (start: string): boolean => {
+    let cur = start;
+    for (;;) {
+      try {
+        if (lstatSync(join(cur, ".git"), { throwIfNoEntry: false })) return true;
+      } catch {
+        // ignore EACCES / ENOTDIR while climbing ancestors
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return false;
+      cur = parent;
+    }
+  };
+  if (climb(dir)) return true;
+  try {
+    const real = realpathSync(dir);
+    if (real !== dir) return climb(real);
+  } catch {
+    // ignore broken or inaccessible target
+  }
+  return false;
+}
+
+const WALK_CONCURRENCY = 16;
+
+/**
+ * The files under `root`, relative to `root`, up to `limit` of them, leaving out the directories named in
+ * `skip`. Uses bounded-concurrency BFS over `readdir` and carries relative path prefixes directly instead of
+ * calling `path.relative()` on every file.
+ */
+async function walk(root: string, limit: number, skip = SKIP_DIRS): Promise<string[]> {
+  const out: string[] = [];
+  let level: { abs: string; rel: string }[] = [{ abs: root, rel: "" }];
+  while (level.length > 0 && out.length < limit) {
+    const next: { abs: string; rel: string }[] = [];
+    for (let i = 0; i < level.length && out.length < limit; i += WALK_CONCURRENCY) {
+      const batch = level.slice(i, i + WALK_CONCURRENCY);
+      const listed = await Promise.all(batch.map((d) => readdir(d.abs, { withFileTypes: true })));
+      for (let b = 0; b < batch.length && out.length < limit; b++) {
+        const { abs: dir, rel: prefix } = batch[b];
+        for (const entry of listed[b]) {
+          if (out.length >= limit) break;
+          const name = entry.name;
+          const rel = prefix ? `${prefix}/${name}` : name;
+          if (entry.isDirectory()) {
+            const childAbs = join(dir, name);
+            if (!skip.has(name) && !PSEUDO_FILESYSTEMS.has(childAbs)) next.push({ abs: childAbs, rel });
+          } else if (entry.isFile()) {
+            out.push(rel); // symlinks are skipped, so walks can't loop
+          }
+        }
+      }
+    }
+    level = next;
   }
   return out;
 }

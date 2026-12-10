@@ -1361,4 +1361,82 @@ describe("cost budget hard stop and prompt cache telemetry (M35)", () => {
     assert.equal(saved.cacheHitRate, 0.225);
     assert.equal(saved.events["cache.break"], 1, "flags only the unexplained drop, ignoring deliberate compaction");
   });
+
+  it("executes contiguous read-only tool batches in parallel while keeping non-read calls as ordering barriers (M38)", async () => {
+    const workDir = await tempDir("jig-m38-batch-");
+    const log: string[] = [];
+    let inflightReads = 0;
+    let maxParallelReads = 0;
+
+    const slowRead: Tool = {
+      definition: {
+        name: "slow_read",
+        description: "test read tool",
+        input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      kind: "read",
+      describe: ({ id }) => String(id),
+      async run({ id }) {
+        const tag = String(id);
+        log.push(`start:${tag}`);
+        inflightReads++;
+        if (inflightReads > maxParallelReads) maxParallelReads = inflightReads;
+        await new Promise((r) => setTimeout(r, 35));
+        inflightReads--;
+        log.push(`end:${tag}`);
+        return `read:${tag}`;
+      },
+    };
+
+    const mutate: Tool = {
+      definition: {
+        name: "mutate",
+        description: "test edit tool",
+        input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+      kind: "edit",
+      describe: ({ id }) => String(id),
+      async run({ id }) {
+        assert.equal(inflightReads, 0, "edit barrier must not overlap with read calls");
+        log.push(`start:${id}`);
+        await new Promise((r) => setTimeout(r, 15));
+        log.push(`end:${id}`);
+        return `edit:${id}`;
+      },
+    };
+
+    const { options, conversation, messages } = setup(
+      [
+        reply([
+          toolUse("c1", "slow_read", { id: "r1" }),
+          toolUse("c2", "slow_read", { id: "r2" }),
+          toolUse("c3", "mutate", { id: "w1" }),
+          toolUse("c4", "slow_read", { id: "r3" }),
+          toolUse("c5", "slow_read", { id: "r4" }),
+        ]),
+        reply([text("All batched.")]),
+      ],
+      { cwd: workDir, tools: [slowRead, mutate] },
+    );
+
+    const res = await runAgent(conversation, options);
+    assert.equal(res.text, "All batched.");
+    assert.equal(maxParallelReads, 2, "contiguous read runs execute concurrently even in mixed replies");
+    // Exact result ordering preserved.
+    assert.deepEqual(
+      resultsIn(messages[2]).map((r) => [r.tool_use_id, r.content]),
+      [
+        ["c1", "read:r1"],
+        ["c2", "read:r2"],
+        ["c3", "edit:w1"],
+        ["c4", "read:r3"],
+        ["c5", "read:r4"],
+      ],
+    );
+    // Strict barrier ordering: both r1/r2 end before w1 starts; w1 ends before r3/r4 start.
+    const w1Start = log.indexOf("start:w1");
+    const w1End = log.indexOf("end:w1");
+    assert.ok(log.indexOf("end:r1") < w1Start && log.indexOf("end:r2") < w1Start);
+    assert.ok(w1End < log.indexOf("start:r3") && w1End < log.indexOf("start:r4"));
+  });
 });

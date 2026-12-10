@@ -500,13 +500,28 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
         toolMs[call.id] = ended[call.id] - started;
       });
     };
-    // Calls that only read (searches, file reads, subagents) can't interfere with each other, so they
-    // run at the same time. Anything else runs in order, since one call may depend on another's effect.
-    const readOnly = calls.every(reads);
+    // Calls that only read (searches, file reads, subagents) can't interfere with each other, so each
+    // contiguous run of read-only calls executes in parallel (even in replies that also edit or run bash).
+    // Non-read calls act as strict ordering barriers and run sequentially in the order given.
     const results: ToolResult[] = [];
     try {
-      if (readOnly) results.push(...(await Promise.all(calls.map(handle))));
-      else for (const [i, call] of calls.entries()) results.push(await handle(call, i));
+      for (let i = 0; i < calls.length; ) {
+        if (reads(calls[i])) {
+          let end = i + 1;
+          while (end < calls.length && reads(calls[end])) end++;
+          if (end - i > 1) {
+            const batch: Promise<ToolResult>[] = [];
+            for (let j = i; j < end; j++) batch.push(handle(calls[j], j));
+            results.push(...(await Promise.all(batch)));
+          } else {
+            results.push(await handle(calls[i], i));
+          }
+          i = end;
+        } else {
+          results.push(await handle(calls[i], i));
+          i++;
+        }
+      }
     } catch (err) {
       // handleToolCall turns failures into results, so only a bug in jig gets here. The error still ends
       // the task, but the calls left open get a result first, so the conversation can go on afterwards.

@@ -368,6 +368,9 @@ export async function readUTF8(abs: string, path: string): Promise<string> {
   return text;
 }
 
+// Reused for non-streaming strict UTF-8 decoding (avoids allocating a new ICU TextDecoder per line in read_file).
+let utf8StrictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 /**
  * Bytes as UTF-8 text, or undefined if they aren't valid UTF-8. A byte order mark stays in the text, so
  * that writing it back keeps the mark. `partial` is for bytes cut off mid-text: a character they end
@@ -375,8 +378,11 @@ export async function readUTF8(abs: string, path: string): Promise<string> {
  */
 export function decodeUTF8(bytes: Uint8Array, partial = false): string | undefined {
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes, { stream: partial });
+    if (partial) return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes, { stream: true });
+    return utf8StrictDecoder.decode(bytes);
   } catch (err) {
+    // Reset shared decoder after any error so no buffered state leaks into subsequent calls.
+    if (!partial) utf8StrictDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     // Other errors, such as text too long for a string, say nothing about the encoding.
     if ((err as { code?: string }).code === "ERR_ENCODING_INVALID_ENCODED_DATA") return undefined;
     throw err;
@@ -400,16 +406,27 @@ export function toCRLF(text: string): string {
   return text.replace(/\r?\n/g, "\r\n");
 }
 
-/** Whether most of a file's lines end in \r\n. */
+/** Whether most of a file's lines end in \r\n (SIMD fast-reject for LF-only files, zero-allocation pass otherwise). */
 export function usesCRLF(text: string): boolean {
-  const crlf = text.split("\r\n").length - 1;
-  return crlf > 0 && crlf >= text.split("\n").length - 1 - crlf;
+  const first = text.indexOf("\r\n");
+  if (first === -1) return false;
+  let crlf = 0;
+  let lf = 0;
+  // Count any LF-only lines before the first CRLF, then classify remaining lines in one pass.
+  for (let i = text.indexOf("\n"); i !== -1 && i < first; i = text.indexOf("\n", i + 1)) lf++;
+  for (let i = first + 1; i !== -1; i = text.indexOf("\n", i + 1)) {
+    if (text.charCodeAt(i - 1) === 13) crlf++;
+    else lf++;
+  }
+  return crlf > 0 && crlf >= lf;
 }
 
-/** Lines in a text, where a trailing newline ends the last line rather than starting another. */
+/** Lines in a text, where a trailing newline ends the last line rather than starting another (zero-allocation). */
 export function countLines(text: string): number {
   if (text === "") return 0;
-  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+  let lines = 1;
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lines++;
+  return text.charCodeAt(text.length - 1) === 10 ? lines - 1 : lines;
 }
 
 /** "1 line", "3 lines" */

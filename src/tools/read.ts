@@ -101,33 +101,40 @@ interface Page {
  */
 async function readPage(file: string, path: string, first: number, limit: number): Promise<Page> {
   const page: Page = { text: "", last: first - 1, lines: 0, counted: true, invalid: false };
+  const outLines: string[] = [];
+  let outChars = 0;
   let line = 1; // the line the next byte belongs to
   let full = false; // whether the page holds all it can
-  let parts: Buffer[] = []; // what is kept of a line on the page
+  let parts: Buffer[] = []; // kept bytes only when a line crosses a chunk boundary
   let size = 0; // the line's bytes so far, kept or not
 
   const keep = (bytes: Buffer) => {
     if (size < LINE_BYTES) parts.push(Buffer.from(bytes.subarray(0, LINE_BYTES - size))); // a copy: the chunk is reused
     size += bytes.length;
   };
-  // The line ended: show it, if it fits.
-  const add = () => {
-    const cut = size > LINE_BYTES;
-    const bytes = Buffer.concat(parts);
-    [parts, size] = [[], 0];
+  // The line ended: show it, if it fits. Fast path decodes a single-chunk slice without Buffer copy/concat.
+  const addLine = (bytes: Buffer, cut: boolean) => {
     const decoded = decodeUTF8(bytes, cut);
     let text = decoded ?? bytes.toString("utf8"); // with � for each byte that isn't UTF-8
-    if (!cut) text = text.replace(/\r$/, ""); // edit_file handles Windows line endings itself
+    if (!cut && text.endsWith("\r")) text = text.slice(0, -1); // edit_file handles Windows line endings itself
     text = shownLine(text, cut);
     const numbered = `${String(line).padStart(6)}\t${text}\n`;
-    if (page.text.length + numbered.length > MAX_CHARS && line > first) {
+    if (outChars + numbered.length > MAX_CHARS && line > first) {
       full = true;
       return;
     }
-    page.text += numbered;
+    outLines.push(numbered);
+    outChars += numbered.length;
     page.last = line;
     page.invalid ||= decoded === undefined;
     full = line - first + 1 >= limit;
+  };
+  const flushParts = () => {
+    const cut = size > LINE_BYTES;
+    const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+    parts = [];
+    size = 0;
+    addLine(bytes, cut);
   };
 
   const chunk = Buffer.alloc(CHUNK_BYTES);
@@ -148,26 +155,42 @@ async function readPage(file: string, path: string, first: number, limit: number
         if (bytes.subarray(0, 8192).includes(0)) throw new Error(`${path} looks like a binary file; not reading it.`);
       }
       position += bytesRead;
-      for (let start = 0; start < bytes.length; ) {
-        const end = bytes.indexOf(10, start); // a newline byte is never part of another character in UTF-8
-        const onPage = !full && line >= first;
-        if (end === -1) {
-          if (onPage) keep(bytes.subarray(start));
-          break;
+      if (full) {
+        // Page is already complete; count remaining newlines tightly via C++ memchr.
+        for (let start = bytes.indexOf(10); start !== -1; start = bytes.indexOf(10, start + 1)) line++;
+      } else {
+        for (let start = 0; start < bytes.length; ) {
+          const end = bytes.indexOf(10, start); // a newline byte is never part of another character in UTF-8
+          const onPage = !full && line >= first;
+          if (end === -1) {
+            if (onPage) keep(bytes.subarray(start));
+            break;
+          }
+          if (onPage) {
+            if (parts.length === 0 && size === 0) {
+              const len = end - start;
+              const cut = len > LINE_BYTES;
+              addLine(bytes.subarray(start, cut ? start + LINE_BYTES : end), cut);
+            } else {
+              keep(bytes.subarray(start, end));
+              flushParts();
+            }
+          }
+          line++;
+          start = end + 1;
+          if (full) {
+            for (let p = bytes.indexOf(10, start); p !== -1; p = bytes.indexOf(10, p + 1)) line++;
+            break;
+          }
         }
-        if (onPage) {
-          keep(bytes.subarray(start, end));
-          add();
-        }
-        line++;
-        start = end + 1;
       }
       atLineStart = bytes[bytesRead - 1] === 10;
     }
   } finally {
     await handle.close();
   }
-  if (!atLineStart && !full && line >= first) add(); // the last line, with no newline after it
+  if (!atLineStart && !full && line >= first) flushParts(); // the last line, with no newline after it
+  page.text = outLines.join("");
   page.lines = atLineStart ? line - 1 : line;
   return page;
 }

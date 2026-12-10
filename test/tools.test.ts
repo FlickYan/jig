@@ -13,7 +13,8 @@ import { deflateRawSync } from "node:zlib";
 import { editTool } from "../src/tools/edit.ts";
 import { checkInput, MAX_OUTPUT_CHARS, parseToolList, selectTools, TOOLS, truncate, type ToolContext } from "../src/tools/index.ts";
 import { readTool } from "../src/tools/read.ts";
-import { FileVersions, hiddenTest, readRegularFile } from "../src/tools/util.ts";
+import { countLines, decodeUTF8, FileVersions, hiddenTest, readRegularFile, usesCRLF } from "../src/tools/util.ts";
+import { overview } from "../src/overview.ts";
 import { writeTool } from "../src/tools/write.ts";
 import { checkLimits } from "../src/tools/write-check.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
@@ -1401,5 +1402,49 @@ describe("scientific data previews and OS signal diagnostics (M34)", () => {
     assert.equal(exitSignalNote(137, "SIGKILL", "it timed out after 5s"), undefined);
     const res = await runCommand("exit 137", cwd, 5);
     assert.match(res, /OOM[\s\S]*\nExit code: 137$/);
+  });
+
+  it("handles zero-alloc line utilities, decoder error reset, chunk-spanning readPage, and O(N) overview deduplication (M38)", async () => {
+    // Shared strict UTF-8 decoder must recover cleanly after invalid byte sequences.
+    assert.equal(decodeUTF8(Buffer.from([0xff, 0xfe, 0x80])), undefined);
+    assert.equal(decodeUTF8(Buffer.from("valid utf-8 你好", "utf8")), "valid utf-8 你好");
+
+    // Zero-alloc usesCRLF and countLines edge cases.
+    assert.equal(usesCRLF(""), false);
+    assert.equal(usesCRLF("a\nb\nc\n"), false);
+    assert.equal(usesCRLF("a\r\nb\r\n"), true);
+    assert.equal(usesCRLF("a\nb\r\n"), true);
+    assert.equal(usesCRLF("a\nb\nc\r\n"), false);
+    assert.equal(usesCRLF("\r\n"), true);
+    assert.equal(countLines(""), 0);
+    assert.equal(countLines("one"), 1);
+    assert.equal(countLines("one\n"), 1);
+    assert.equal(countLines("one\ntwo\n"), 2);
+    assert.equal(countLines("one\ntwo"), 2);
+
+    // read_file across a >64KB chunk boundary with CRLF and an over-long line.
+    const longLine = "x".repeat(9000);
+    const body = `${Array.from({ length: 1500 }, (_, i) => `row-${i + 1}`).join("\r\n")}\r\n${longLine}\r\nlast-line`;
+    await writeFile(join(cwd, "chunked.txt"), body);
+    const page1 = await read("chunked.txt", { offset: 1, limit: 3 });
+    assert.match(page1, /\s+1\trow-1\n\s+2\trow-2\n\s+3\trow-3\n\n\(Showed lines 1-3 of 1502\./);
+    const pageEnd = await read("chunked.txt", { offset: 1501, limit: 5 });
+    assert.match(pageEnd, /1501\tx+\u2026 \[line truncated\]\n\s+1502\tlast-line\n$/);
+
+    // overview depth bucket ordering + unique vs duplicate basename matching.
+    await mkdir(join(cwd, "a/b"), { recursive: true });
+    await mkdir(join(cwd, "c/d"), { recursive: true });
+    await writeFile(join(cwd, "root.ts"), "export const r = 1;\n");
+    await writeFile(join(cwd, "a/index.ts"), "export const a = 1;\n");
+    await writeFile(join(cwd, "c/index.ts"), "export const c = 1;\n");
+    await writeFile(join(cwd, "a/b/unique_leaf.ts"), "export const u = 1;\n");
+    const ov = await overview("Check index.ts and unique_leaf.ts", { cwd, versions: new FileVersions(), list: true });
+    assert.ok(ov);
+    assert.equal(ov.shown, 1, "ambiguous basename index.ts is skipped while unique_leaf.ts is shown");
+    assert.match(ov.text, /a\/b\/unique_leaf\.ts:\n\s+1\texport const u = 1;/);
+    const rootIdx = ov.text.indexOf("root.ts");
+    const aIdx = ov.text.indexOf("a/index.ts");
+    const leafIdx = ov.text.indexOf("a/b/unique_leaf.ts");
+    assert.ok(rootIdx >= 0 && rootIdx < aIdx && aIdx < leafIdx, "shallowest files listed before deeper files");
   });
 });
