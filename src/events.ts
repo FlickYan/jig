@@ -11,6 +11,7 @@
 import { closeSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { addUsage, type AgentUI, type Usage, WRAP_UP } from "./agent.ts";
+import { context } from "./context.ts";
 import { redact } from "./export.ts";
 import type { CallModel } from "./model.ts";
 import type { Output } from "./outputs.ts";
@@ -393,10 +394,40 @@ export class Lines {
     }
     const lost = this.held.length;
     this.lose();
-    if (lost) notice(`The --events reader ${why}: ${count(lost)} written.`);
+    if (lost) this.emitExitNotice(`The --events reader ${why}: ${count(lost)} written.`);
     const size = this.limit % 2 ** 20 ? `${this.limit} bytes` : `${this.limit / 2 ** 20} MiB`;
-    if (this.dropped) notice(`The --events reader was too far behind: ${count(this.dropped)} written, past the ${size} jig holds for it.`);
+    if (this.dropped) this.emitExitNotice(`The --events reader was too far behind: ${count(this.dropped)} written, past the ${size} jig holds for it.`);
     return lost;
+  }
+
+  /**
+   * Emits a final flush notice even if `process.stderr` still holds an unsent JS stream backlog when
+   * `flush()` ran synchronously (e.g. a long reply streamed over a small macOS pipe before SIGTERM):
+   * an imminent `process.exit()` discards buffered Writable stream chunks, so fall back to direct
+   * `writeSync(2, ...)` when stderr has pending buffered bytes.
+   */
+  private emitExitNotice(text: string): void {
+    const useDirectStderr = this.io === system && this.fd === 1 && !context().silent;
+    if (!useDirectStderr || process.stderr.writableLength === 0) {
+      notice(text);
+      if (!useDirectStderr || process.stderr.writableLength === 0) return;
+    } else {
+      context().told?.(text);
+    }
+    let remaining: Uint8Array = Buffer.from(`\n${text}\n`);
+    const deadline = this.io.now() + 500;
+    while (remaining.length > 0) {
+      try {
+        const n = writeSync(2, remaining);
+        remaining = remaining.subarray(n);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EAGAIN" && this.io.now() < deadline) {
+          this.io.wait(5);
+          continue;
+        }
+        return;
+      }
+    }
   }
 
   // The retry, on a timer: a write failing there with something other than EAGAIN or EPIPE (EIO, say) would
