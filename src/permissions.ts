@@ -59,6 +59,7 @@ export class Permissions {
   private readonly dirs: string[];
   private readonly allowRules: string[][];
   private readonly denyRules: string[];
+  private readonly compiledDenyRules: { rule: string; words: string[] }[];
   private readonly contained: boolean;
   private readonly outputs?: OutputFiles;
   /** Programs the user chose to always allow for this session, like "python3". */
@@ -77,6 +78,7 @@ export class Permissions {
     this.dirs = dirs;
     this.allowRules = allow.map((rule) => rule.split(/\s+/));
     this.denyRules = deny;
+    this.compiledDenyRules = deny.map((rule) => ({ rule, words: rule.split(/\s+/) }));
     this.contained = contained;
     this.outputs = outputs;
   }
@@ -108,7 +110,12 @@ export class Permissions {
    * runs a longer script), so a rule that matches only what runs refuses it all the same.
    */
   denies(command: string): string | undefined {
-    return this.denyRules.find((rule) => matchesDenyRule(command, rule));
+    if (this.compiledDenyRules.length === 0) return undefined;
+    const segments = commandSegments(command);
+    for (const { rule, words } of this.compiledDenyRules) {
+      if (segmentsMatchWords(segments, words)) return rule;
+    }
+    return undefined;
   }
 
   /**
@@ -178,6 +185,69 @@ export class Permissions {
   }
 }
 
+const SEGMENT_SPLIT = /&&|\|\||[;|&\n()`]|\$\(/;
+
+function stripEdgeQuotes(token: string): string {
+  let start = 0;
+  let end = token.length;
+  while (start < end) {
+    const ch = token.charCodeAt(start);
+    if (ch === 34 || ch === 39 || ch === 36) start++; // ", ', $
+    else break;
+  }
+  while (end > start) {
+    const ch = token.charCodeAt(end - 1);
+    if (ch === 34 || ch === 39) end--; // ", '
+    else break;
+  }
+  return start === 0 && end === token.length ? token : token.slice(start, end);
+}
+
+/** Splits a shell command once into cleaned token arrays per simple-command segment. */
+function commandSegments(command: string): string[][] {
+  const parts = command.split(SEGMENT_SPLIT);
+  const segments: string[][] = [];
+  for (let p = 0; p < parts.length; p++) {
+    const raw = parts[p];
+    const tokens: string[] = [];
+    let i = 0;
+    const len = raw.length;
+    while (i < len) {
+      while (i < len && raw.charCodeAt(i) <= 32) i++;
+      if (i >= len) break;
+      let j = i + 1;
+      while (j < len && raw.charCodeAt(j) > 32) j++;
+      const cleaned = stripEdgeQuotes(raw.slice(i, j));
+      if (cleaned) tokens.push(cleaned);
+      i = j;
+    }
+    if (tokens.length > 0) segments.push(tokens);
+  }
+  return segments;
+}
+
+function segmentsMatchWords(segments: string[][], words: string[]): boolean {
+  const targetLen = words.length;
+  const first = words[0];
+  for (let s = 0; s < segments.length; s++) {
+    const tokens = segments[s];
+    let next = 0;
+    for (let t = 0; t < tokens.length; t++) {
+      const tok = tokens[t];
+      if (next === 0) {
+        if (tok === first) {
+          if (targetLen === 1) return true;
+          next = 1;
+        }
+      } else if (tok === words[next]) {
+        next++;
+        if (next === targetLen) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Whether a command contains a deny rule's words, in order, within one simple command, looking inside
  * quotes and substitutions too. So "git push" also matches `git -C repo push`, `cd x && git push` and
@@ -185,14 +255,5 @@ export class Permissions {
  * every disguise (`g\it push`), so they are a guardrail; the sandbox is what actually contains commands.
  */
 export function matchesDenyRule(command: string, rule: string): boolean {
-  const words = rule.split(/\s+/);
-  for (const part of command.split(/&&|\|\||[;|&\n()`]|\$\(/)) {
-    const tokens = part.split(/\s+/).map((token) => token.replace(/^["'$]+|["']+$/g, "")).filter(Boolean);
-    let next = 0; // how many of the rule's words have been seen, in order
-    for (const token of tokens) {
-      if (token === words[next]) next++;
-      if (next === words.length) return true;
-    }
-  }
-  return false;
+  return segmentsMatchWords(commandSegments(command), rule.split(/\s+/));
 }

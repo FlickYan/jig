@@ -1452,4 +1452,57 @@ describe("cost budget hard stop and prompt cache telemetry (M35)", () => {
     assert.ok(log.indexOf("end:r1") < w1Start && log.indexOf("end:r2") < w1Start);
     assert.ok(w1End < log.indexOf("start:r3") && w1End < log.indexOf("start:r4"));
   });
+
+  it("detects 2-step alternating ping-pong loops and supports one-shot loopNudge recovery (M40)", async () => {
+    const workDir = await tempDir("jig-m40-loop-");
+    await writeFile(join(workDir, "a.txt"), "alpha\n");
+    await writeFile(join(workDir, "b.txt"), "beta\n");
+
+    // 1. Alternating A -> B -> A -> B -> A -> B stops after 6 steps with stop="loop"
+    const pingPong = [
+      reply([toolUse("p1", "read_file", { path: "a.txt" })]),
+      reply([toolUse("p2", "read_file", { path: "b.txt" })]),
+      reply([toolUse("p3", "read_file", { path: "a.txt" })]),
+      reply([toolUse("p4", "read_file", { path: "b.txt" })]),
+      reply([toolUse("p5", "read_file", { path: "a.txt" })]),
+      reply([toolUse("p6", "read_file", { path: "b.txt" })]),
+      reply([text("Should never reach step 7")]),
+    ];
+    const s1 = setup(pingPong, { cwd: workDir, maxSteps: 10 });
+    const r1 = await runAgent(s1.conversation, s1.options);
+    assert.equal(r1.stop, "loop");
+    assert.equal(r1.steps, 6);
+
+    // 2. With loopNudge enabled, injects a one-shot nudge on step 4 (A->B->A->B), letting the model recover
+    const events: string[] = [];
+    const notices: string[] = [];
+    const recovered = [
+      reply([toolUse("n1", "read_file", { path: "a.txt" })]),
+      reply([toolUse("n2", "read_file", { path: "b.txt" })]),
+      reply([toolUse("n3", "read_file", { path: "a.txt" })]),
+      reply([toolUse("n4", "read_file", { path: "b.txt" })]),
+      reply([text("Broke out of the loop and finished.")]),
+    ];
+    const s2 = setup(recovered, {
+      cwd: workDir,
+      maxSteps: 10,
+      loopNudge: true,
+      count: (e) => void events.push(e),
+      ui: { toolCall() {}, toolResult() {}, notice: (n) => void notices.push(n) },
+    });
+    const r2 = await runAgent(s2.conversation, s2.options);
+    assert.equal(r2.stop, "end_turn");
+    assert.equal(r2.text, "Broke out of the loop and finished.");
+    assert.deepEqual(events, ["loop.nudged"]);
+    assert.ok(notices.some((n) => n.includes("nudging the model")));
+
+    // 3. If the model ignores the one-shot nudge and keeps repeating, hard-stops immediately at SAME_STEPS (step 5)
+    const stubborn = Array.from({ length: 12 }, (_, i) => reply([toolUse(`s${i}`, "read_file", { path: "a.txt" })]));
+    const events3: string[] = [];
+    const s3 = setup(stubborn, { cwd: workDir, maxSteps: 15, loopNudge: true, count: (e) => void events3.push(e) });
+    const r3 = await runAgent(s3.conversation, s3.options);
+    assert.equal(r3.stop, "loop");
+    assert.equal(r3.steps, 5, "nudge fires on step 4, ignored repeat hard-stops on step 5 without wasting extra turns");
+    assert.deepEqual(events3, ["loop.nudged", "loop"]);
+  });
 });

@@ -68,9 +68,17 @@ const ASSIGNMENT_FIND = new RegExp(
   "i",
 );
 
+/** Shortest possible match across all secret patterns is `://:xxx@` (8 chars). */
+const MIN_SECRET_LENGTH = 8;
+
+/** Fast O(1)-rejected prefilter for callers walking large object graphs without allocating `{ text, count }`. */
+export function mightContainSecret(text: string): boolean {
+  return text.length >= MIN_SECRET_LENGTH && ANY_REDACT_GATE.test(text);
+}
+
 /** What kind of secret the text seems to hold, or undefined. */
 export function findSecret(text: string): string | undefined {
-  if (!ANY_FIND_GATE.test(text)) return undefined;
+  if (text.length < MIN_SECRET_LENGTH || !ANY_FIND_GATE.test(text)) return undefined;
   if (KEY_PREFIX_GATE.test(text)) {
     for (const [label, pattern] of KEYS) {
       if (pattern.test(text)) return label;
@@ -98,7 +106,7 @@ const ASSIGNMENT_REDACT = new RegExp(String.raw`(${ASSIGNMENT})(?=[\w+/=~!@#$%^&
 
 /** The text with everything that looks like a secret replaced by [REDACTED], and how many there were. */
 export function redactSecrets(text: string): { text: string; count: number } {
-  if (!ANY_REDACT_GATE.test(text)) return { text, count: 0 };
+  if (text.length < MIN_SECRET_LENGTH || !ANY_REDACT_GATE.test(text)) return { text, count: 0 };
   let count = 0;
   if (KEY_PREFIX_GATE.test(text)) {
     text = text.replace(ALL_KEYS_REDACT, () => {

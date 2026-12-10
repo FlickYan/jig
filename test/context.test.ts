@@ -10,6 +10,7 @@ import OpenAI from "openai";
 import { runAgent, type AgentOptions } from "../src/agent.ts";
 import { compact, maskObservations } from "../src/compact.ts";
 import { Conversation, estimateTokens } from "../src/conversation.ts";
+import { redact } from "../src/export.ts";
 import { loadMemories } from "../src/memory.ts";
 import { type CallModel, type ModelTurn, tooLong } from "../src/model.ts";
 import { overview, overviewLimits, type Part } from "../src/overview.ts";
@@ -885,5 +886,57 @@ describe("two-stage compaction (observation masking + verification checklist)", 
     const reqLine = JSON.stringify({ type: "message", request: "Fix UTF-8 streaming!", message: { role: "user", content: "Fix UTF-8 streaming!" } });
     await writeFile(bigPath, `${bigStart}\n${reqLine}\n${"{\"type\":\"message\"}\n".repeat(200)}`);
     assert.equal(SessionFile.firstRequest(bigPath), "Fix UTF-8 streaming!");
+  });
+
+  it("loads tail-compacted large sessions without parsing pre-compaction history and shares clean objects in redact() (M40)", async () => {
+    const pad = "中".repeat(600);
+    const lines: string[] = [JSON.stringify({ type: "start", cwd: dir, model: "m", date: "" })];
+    for (let i = 0; i < 160; i++) {
+      // Include a decoy `"type":"compaction"` substring inside a regular message to verify structural matching.
+      lines.push(JSON.stringify({ type: "message", message: { role: "user", content: `old-${i} {"type":"compaction"} ${pad}` } }));
+    }
+    const summaryMsg = { role: "user", content: "COMPACTED_SUMMARY" };
+    const afterMsg = { role: "assistant", content: [text("Continuing after compaction.")] };
+    lines.push(JSON.stringify({ type: "compaction", messages: [summaryMsg] }));
+    lines.push(JSON.stringify({ type: "message", message: afterMsg }));
+
+    const bigSession = join(dir, "tail-compacted.jsonl");
+    await writeFile(bigSession, `${lines.join("\n")}\n`);
+    const fast = SessionFile.load(bigSession);
+    assert.equal(fast.length, 2);
+    assert.deepEqual(fast[0], summaryMsg);
+    assert.deepEqual(fast[1], afterMsg);
+    const whole = SessionFile.load(bigSession, true);
+    assert.equal(whole.length, 161, "whole=true still returns all non-compaction messages");
+
+    // Fallback when compaction is older than the 128 KiB tail window
+    const deepLines: string[] = [
+      JSON.stringify({ type: "start", cwd: dir, model: "m", date: "" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: "pre-compact" } }),
+      JSON.stringify({ type: "compaction", messages: [summaryMsg] }),
+    ];
+    for (let i = 0; i < 120; i++) {
+      deepLines.push(JSON.stringify({ type: "message", message: { role: "user", content: `post-${i} ${pad}` } }));
+    }
+    const deepSession = join(dir, "deep-compacted.jsonl");
+    await writeFile(deepSession, `${deepLines.join("\n")}\n`);
+    const deepLoaded = SessionFile.load(deepSession);
+    assert.equal(deepLoaded.length, 121);
+    assert.deepEqual(deepLoaded[0], summaryMsg);
+
+    // Copy-on-write redact(): returns exact input reference when clean, never mutates input when redacting
+    const clean = { role: "user", items: [{ id: "t1", note: "regular text without keys" }] };
+    const cleanRes = redact(clean);
+    assert.equal(cleanRes.count, 0);
+    assert.equal(cleanRes.value, clean, "clean tree preserves exact reference with zero copies");
+    assert.equal(cleanRes.value.items, clean.items);
+
+    const dirty = { safe: { ok: true }, secret: "postgres://u:superpass@db.prod/app", urlEdge: "://:abc@prod" };
+    const dirtyRes = redact(dirty);
+    assert.equal(dirtyRes.count, 2);
+    assert.notEqual(dirtyRes.value, dirty);
+    assert.equal(dirtyRes.value.safe, dirty.safe, "untouched sibling branch is still shared");
+    assert.equal(dirty.secret, "postgres://u:superpass@db.prod/app", "original object is not mutated");
+    assert.match(dirtyRes.value.secret, /\[REDACTED\]/);
   });
 });

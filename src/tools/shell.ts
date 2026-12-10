@@ -27,6 +27,7 @@ export const TEST_COMMAND = /\b(pytest|unittest|tox|npm (run )?test|yarn test|pn
  * writes solve.py, whatever its lines say, up to the line with the delimiter.
  */
 export function withoutHeredocs(command: string): string {
+  if (!command.includes("<<")) return command;
   const lines: string[] = [];
   let heredoc: string | undefined;
   for (const line of command.split("\n")) {

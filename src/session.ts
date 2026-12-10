@@ -1,5 +1,5 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { projectDir } from "./paths.ts";
@@ -82,17 +82,26 @@ export class SessionFile {
 
   /** The messages a session file ended with; with `whole`, every message it holds, as if never compacted. */
   static load(path: string, whole = false): MessageParam[] {
-    let messages: MessageParam[] = [];
-    for (const line of readFileSync(path, "utf8").split("\n")) {
-      let entry: Entry;
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        continue; // blank, or cut off by a crash mid-write
-      }
-      if (entry.type === "message") messages.push(entry.message);
-      else if (entry.type === "compaction" && !whole) messages = [...entry.messages];
+    if (!whole) {
+      // Fast tail-read path for large compacted sessions: inspect the trailing 128 KiB first so
+      // resuming a multi-megabyte session never reads or parses pre-compaction history.
+      const tail = loadFromTailCompaction(path);
+      if (tail !== undefined) return answerOpenToolCalls(tail);
     }
+
+    const text = readFileSync(path, "utf8");
+    let messages: MessageParam[] = [];
+    let start = 0;
+
+    if (!whole) {
+      const found = findLastCompaction(text, 0);
+      if (found) {
+        messages = found.messages;
+        start = found.nextStart;
+      }
+    }
+
+    parseMessagesFrom(text, start, whole, messages);
     return answerOpenToolCalls(messages);
   }
 
@@ -145,6 +154,77 @@ export class SessionFile {
       closeSync(fd);
     }
     return "";
+  }
+}
+
+const TAIL_LOAD_BYTES = 131_072; // 128 KiB fast tail check for compacted sessions
+
+function findLastCompaction(text: string, minLineStart: number): { messages: MessageParam[]; nextStart: number } | undefined {
+  let searchEnd = text.length;
+  while (searchEnd > minLineStart) {
+    const hit = text.lastIndexOf('"type":"compaction"', searchEnd);
+    if (hit < minLineStart) break;
+    const prevNl = hit > 0 ? text.lastIndexOf("\n", hit - 1) : -1;
+    const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+    if (lineStart < minLineStart) break;
+    const nextNl = text.indexOf("\n", hit);
+    const lineEnd = nextNl === -1 ? text.length : nextNl;
+    try {
+      const entry = JSON.parse(text.slice(lineStart, lineEnd)) as Entry;
+      if (entry.type === "compaction" && Array.isArray(entry.messages)) {
+        return { messages: [...entry.messages], nextStart: nextNl === -1 ? text.length : nextNl + 1 };
+      }
+    } catch {
+      // Malformed or cut-off line; keep scanning earlier lines.
+    }
+    searchEnd = lineStart - 1;
+  }
+  return undefined;
+}
+
+function parseMessagesFrom(text: string, start: number, whole: boolean, messages: MessageParam[]): void {
+  let pos = start;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl === -1 ? text.length : nl;
+    if (end > pos) {
+      let entry: Entry;
+      try {
+        entry = JSON.parse(text.slice(pos, end));
+      } catch {
+        pos = nl === -1 ? text.length : nl + 1;
+        continue; // blank, or cut off by a crash mid-write
+      }
+      if (entry.type === "message") messages.push(entry.message);
+      else if (entry.type === "compaction" && !whole) {
+        messages.length = 0;
+        messages.push(...entry.messages);
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+}
+
+function loadFromTailCompaction(path: string): MessageParam[] | undefined {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    if (size <= TAIL_LOAD_BYTES) return undefined;
+    const buf = Buffer.allocUnsafe(TAIL_LOAD_BYTES);
+    const bytesRead = readSync(fd, buf, 0, TAIL_LOAD_BYTES, size - TAIL_LOAD_BYTES);
+    if (bytesRead <= 0) return undefined;
+    const slice = buf.subarray(0, bytesRead);
+    // Start strictly after the first complete newline byte so we never cut a line or multi-byte UTF-8 char.
+    const firstNl = slice.indexOf(10);
+    if (firstNl === -1) return undefined;
+    const tailText = slice.subarray(firstNl + 1).toString("utf8");
+    const found = findLastCompaction(tailText, 0);
+    if (!found) return undefined;
+    parseMessagesFrom(tailText, found.nextStart, false, found.messages);
+    return found.messages;
+  } finally {
+    closeSync(fd);
   }
 }
 

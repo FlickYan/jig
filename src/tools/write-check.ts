@@ -68,6 +68,7 @@ const CHECKS: Record<string, Check> = {
   ".json": { name: "JSON.parse", names: /./, run: async (_file, _path, text) => jsonError(text) },
   ".jsonl": { name: "JSONL line-by-line JSON.parse", names: /./, run: async (_file, _path, text) => jsonlError(text) },
   ".ndjson": { name: "JSONL line-by-line JSON.parse", names: /./, run: async (_file, _path, text) => jsonlError(text) },
+  ".toml": { name: "TOML syntax check", names: /./, run: async (_file, _path, text) => tomlError(text) },
 };
 
 /**
@@ -196,6 +197,230 @@ function jsonlError(text: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * Zero-dependency TOML syntax validator (M40): catches unclosed strings (single- and multi-line), mismatched
+ * or unclosed brackets/braces, malformed table headers or keys, missing '=' or values, and duplicate keys or
+ * explicit tables within the same scope.
+ */
+export function tomlError(text: string): string | undefined {
+  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const lines = source.split(/\r?\n/);
+  let multiQuote: '"""' | "'''" | null = null;
+  let multiStartLine = 0;
+  const stack: Array<{ ch: "[" | "{"; line: number }> = [];
+  let currentScope = "";
+  const definedTables = new Set<string>();
+  const arrayCounts = new Map<string, number>();
+  const seenKeys = new Set<string>();
+
+  const scanValueChunk = (line: string, start: number, lineNum: number): string | undefined => {
+    let i = start;
+    const len = line.length;
+    while (i < len) {
+      if (multiQuote) {
+        const q = multiQuote[0];
+        if (q === '"' && line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (line[i] === q && line[i + 1] === q && line[i + 2] === q) {
+          let run = 3;
+          while (i + run < len && line[i + run] === q) run++;
+          if (run > 5) return `line ${lineNum}: too many consecutive quotes in multi-line string`;
+          multiQuote = null;
+          i += run;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      const ch = line[i];
+      if (ch === "#") break;
+      if (ch === '"' && line[i + 1] === '"' && line[i + 2] === '"') {
+        multiQuote = '"""';
+        multiStartLine = lineNum;
+        i += 3;
+        continue;
+      }
+      if (ch === "'" && line[i + 1] === "'" && line[i + 2] === "'") {
+        multiQuote = "'''";
+        multiStartLine = lineNum;
+        i += 3;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        let closed = false;
+        while (i < len) {
+          if (line[i] === "\\") {
+            i += 2;
+            continue;
+          }
+          if (line[i] === '"') {
+            closed = true;
+            i++;
+            break;
+          }
+          i++;
+        }
+        if (!closed) return `line ${lineNum}: unclosed basic string`;
+        continue;
+      }
+      if (ch === "'") {
+        const close = line.indexOf("'", i + 1);
+        if (close === -1) return `line ${lineNum}: unclosed literal string`;
+        i = close + 1;
+        continue;
+      }
+      if (ch === "[" || ch === "{") {
+        stack.push({ ch, line: lineNum });
+      } else if (ch === "]") {
+        if (stack.at(-1)?.ch !== "[") return `line ${lineNum}: unexpected ']'`;
+        stack.pop();
+      } else if (ch === "}") {
+        if (stack.at(-1)?.ch !== "{") return `line ${lineNum}: unexpected '}'`;
+        stack.pop();
+      }
+      i++;
+    }
+    return undefined;
+  };
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const lineNum = idx + 1;
+    const line = lines[idx];
+    if (multiQuote || stack.length > 0) {
+      const err = scanValueChunk(line, 0, lineNum);
+      if (err) return err;
+      continue;
+    }
+
+    let pos = skipWs(line, 0);
+    if (pos >= line.length || line[pos] === "#") continue;
+
+    if (line[pos] === "[") {
+      const isArray = line[pos + 1] === "[";
+      pos += isArray ? 2 : 1;
+      const parsed = parseTomlKeyPath(line, pos, "]");
+      if ("error" in parsed) return `line ${lineNum}: ${parsed.error}`;
+      pos = parsed.end;
+      if (isArray) {
+        if (line[pos] !== "]" || line[pos + 1] !== "]") return `line ${lineNum}: unclosed array-of-tables header`;
+        pos += 2;
+      } else {
+        if (line[pos] !== "]") return `line ${lineNum}: unclosed table header`;
+        pos += 1;
+      }
+      pos = skipWs(line, pos);
+      if (pos < line.length && line[pos] !== "#") {
+        return `line ${lineNum}: unexpected trailing content after table header`;
+      }
+      const decorated = decorateTomlScope(parsed.segments, arrayCounts, isArray);
+      if (isArray) {
+        const nextCount = (arrayCounts.get(decorated) ?? 0) + 1;
+        arrayCounts.set(decorated, nextCount);
+        currentScope = `${decorated}#${nextCount}`;
+      } else {
+        if (definedTables.has(decorated)) return `line ${lineNum}: duplicate table [${parsed.segments.join(".")}]`;
+        definedTables.add(decorated);
+        currentScope = decorated;
+      }
+      continue;
+    }
+
+    const parsed = parseTomlKeyPath(line, pos, "=");
+    if ("error" in parsed) return `line ${lineNum}: ${parsed.error}`;
+    pos = parsed.end + 1; // skip '='
+    pos = skipWs(line, pos);
+    if (pos >= line.length || line[pos] === "#") return `line ${lineNum}: missing value after '='`;
+    const keyId = `${currentScope}\0${parsed.segments.join("\x1f")}`;
+    if (seenKeys.has(keyId)) return `line ${lineNum}: duplicate key "${parsed.segments.join(".")}"`;
+    seenKeys.add(keyId);
+
+    const err = scanValueChunk(line, pos, lineNum);
+    if (err) return err;
+  }
+
+  if (multiQuote) return `line ${multiStartLine}: unclosed multi-line string`;
+  if (stack.length > 0) {
+    const top = stack.at(-1)!;
+    return `line ${top.line}: unclosed '${top.ch}'`;
+  }
+  return undefined;
+}
+
+function skipWs(line: string, pos: number): number {
+  while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) pos++;
+  return pos;
+}
+
+function parseTomlKeyPath(line: string, start: number, stopChar: "]" | "="): { segments: string[]; end: number } | { error: string } {
+  const segments: string[] = [];
+  let pos = skipWs(line, start);
+  const len = line.length;
+  while (true) {
+    if (pos >= len) return { error: stopChar === "]" ? "unclosed table header" : "expected '=' after key" };
+    const ch = line[pos];
+    if (ch === '"') {
+      pos++;
+      let out = "";
+      let closed = false;
+      while (pos < len) {
+        if (line[pos] === "\\") {
+          if (pos + 1 >= len) break;
+          out += line[pos + 1];
+          pos += 2;
+          continue;
+        }
+        if (line[pos] === '"') {
+          closed = true;
+          pos++;
+          break;
+        }
+        out += line[pos++];
+      }
+      if (!closed) return { error: "unclosed basic string in key" };
+      segments.push(out);
+    } else if (ch === "'") {
+      const close = line.indexOf("'", pos + 1);
+      if (close === -1) return { error: "unclosed literal string in key" };
+      segments.push(line.slice(pos + 1, close));
+      pos = close + 1;
+    } else {
+      const segStart = pos;
+      while (pos < len && /[A-Za-z0-9_-]/.test(line[pos])) pos++;
+      if (pos === segStart) {
+        return { error: stopChar === "]" ? "invalid table header" : "invalid key" };
+      }
+      segments.push(line.slice(segStart, pos));
+    }
+    pos = skipWs(line, pos);
+    if (pos < len && line[pos] === ".") {
+      pos = skipWs(line, pos + 1);
+      continue;
+    }
+    if (pos < len && line[pos] === stopChar) {
+      return { segments, end: pos };
+    }
+    if (pos >= len) {
+      return { error: stopChar === "]" ? "unclosed table header" : "expected '=' after key" };
+    }
+    return { error: stopChar === "]" ? "invalid table header" : "expected '=' after key" };
+  }
+}
+
+function decorateTomlScope(segments: string[], arrayCounts: Map<string, number>, isArray: boolean): string {
+  let acc = "";
+  for (let i = 0; i < segments.length; i++) {
+    acc = acc ? `${acc}\x1f${segments[i]}` : segments[i];
+    if (i < segments.length - 1 || !isArray) {
+      const count = arrayCounts.get(acc);
+      if (count !== undefined) acc = `${acc}#${count}`;
+    }
+  }
+  return acc;
 }
 
 /** write_file must leave a file at most this share of its lines for its placeholders to be reported. */

@@ -28,6 +28,11 @@ export function subagentTool(setup: SubagentSetup): Tool {
         properties: {
           description: { type: "string", description: "A short label for the task, 3 to 5 words" },
           prompt: { type: "string", description: "The task, with all the context the subagent needs, and what to report back" },
+          max_steps: {
+            type: "integer",
+            minimum: 1,
+            description: `Optional step cap for this subagent (1 to ${setup.maxSteps}; defaults to ${setup.maxSteps}). Use a smaller cap for quick lookups.`,
+          },
         },
         required: ["description", "prompt"],
         additionalProperties: false,
@@ -37,13 +42,17 @@ export function subagentTool(setup: SubagentSetup): Tool {
     describe: ({ description }) => String(description),
 
     async run(input, { signal, usage }) {
-      const { description, prompt } = input as { description: string; prompt: string };
+      const { description, prompt, max_steps } = input as { description: string; prompt: string; max_steps?: number };
       if (setup.maxCost && setup.maxCost.spent() >= setup.maxCost.limit) {
         setup.count?.("costLimit");
         return "(The subagent stopped early: cost_limit.)";
       }
+      const maxSteps =
+        typeof max_steps === "number" && Number.isFinite(max_steps) && max_steps >= 1
+          ? Math.min(setup.maxSteps, Math.max(1, Math.floor(max_steps)))
+          : setup.maxSteps;
       const conversation = new Conversation(undefined, [{ role: "user", content: prompt }]);
-      const result = await runAgent(conversation, { ...setup, ui: setup.ui(description) }, signal);
+      const result = await runAgent(conversation, { ...setup, maxSteps, ui: setup.ui(description) }, signal);
       if (usage) addUsage(usage, asApiUsage(result.usage)); // the task's cost includes its subagents'
       let answer = result.text.trim();
       const overCost = setup.maxCost !== undefined && setup.maxCost.spent() >= setup.maxCost.limit;

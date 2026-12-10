@@ -95,6 +95,8 @@ export interface AgentOptions {
   fallback?: { model: string; callModel: CallModel };
   /** Stage-1 zero-LLM observation masking before full LLM summarization (--mask-observations). */
   maskObservations?: boolean;
+  /** Inject one self-correction nudge before hard-stopping a repeating or 2-step ping-pong tool loop (M40). */
+  loopNudge?: boolean;
   /** A second model that checks the work against the task the first time the model stops (--reviewer). */
   reviewer?: Reviewer;
   /**
@@ -235,9 +237,12 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
   // before the last one, for the log that follows a summary.
   let compactFrom = 1;
   let compactedWork: MessageParam[] = [];
-  // The last step's calls and results, and how many steps in a row have had the same.
+  // The last step's calls and results, how many steps in a row have had the same, and a 6-step ring buffer
+  // for detecting 2-step alternating ping-pong cycles (A -> B -> A -> B -> A -> B).
   let lastStep = "";
   let sameSteps = 0;
+  let recentSteps: string[] = [];
+  let nudgedLoop = false;
   // --finish-gate: whether it has looked at the work yet, and what the task's calls did (see Trail).
   let gated = false;
   const trail: Trail = { changed: [] };
@@ -347,7 +352,11 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
     const calls = reply.content.filter((block): block is ToolUse => block.type === "tool_use");
     // A step without calls ends a run of identical ones: what follows it (a request to go on, or to check
     // the work, or a reviewer's problems) gives the model something new to act on.
-    if (calls.length === 0) lastStep = "";
+    if (calls.length === 0) {
+      lastStep = "";
+      sameSteps = 0;
+      recentSteps = [];
+    }
     // The reply's text, after that of the replies it continues if they were cut off at the output limit.
     const answer = unfinished + replyText(reply);
     unfinished = "";
@@ -555,15 +564,41 @@ export async function runAgent(conversation: Conversation, opts: AgentOptions, s
       return result("cost_limit", step);
     }
 
-    // The same calls with the same results, step after step: what the model sees doesn't change, so neither
-    // will what it does, and it would spend the steps left on them (milestone 27's trained model made the
-    // same call 5 or more times in a row in 25 of 69 attempts). The results count, so polling that gets
-    // somewhere isn't stopped. A long output's file has a new name each time, which doesn't count.
+    // The same calls with the same results, step after step (or a 2-step alternating ping-pong cycle
+    // A -> B -> A -> B -> A -> B): what the model sees doesn't change, so neither will what it does.
+    // The results count, so polling that gets somewhere isn't stopped. A long output's file has a new
+    // name each time, which doesn't count.
     const same = (content: ToolResult["content"]) => (typeof content === "string" ? withoutOutputFileNames(content) : content);
     const thisStep = JSON.stringify(calls.map((_, i) => [keys[i], same(results[i].content), results[i].is_error]));
     sameSteps = thisStep === lastStep ? sameSteps + 1 : 1;
     lastStep = thisStep;
-    if (sameSteps >= SAME_STEPS) {
+    recentSteps.push(thisStep);
+    if (recentSteps.length > 6) recentSteps.shift();
+    const pingPong2 =
+      recentSteps.length >= 4 &&
+      recentSteps.at(-1) === recentSteps.at(-3) &&
+      recentSteps.at(-2) === recentSteps.at(-4) &&
+      recentSteps.at(-1) !== recentSteps.at(-2);
+    const pingPong3 =
+      recentSteps.length === 6 &&
+      recentSteps[0] === recentSteps[2] &&
+      recentSteps[2] === recentSteps[4] &&
+      recentSteps[1] === recentSteps[3] &&
+      recentSteps[3] === recentSteps[5] &&
+      recentSteps[0] !== recentSteps[1];
+
+    if (opts.loopNudge && !nudgedLoop && step < opts.maxSteps && (sameSteps === SAME_STEPS - 1 || pingPong2)) {
+      nudgedLoop = true;
+      opts.count?.("loop.nudged");
+      opts.ui.notice("Repeated tool calls detected; nudging the model to try a different approach.");
+      const lastMsg = conversation.messages.at(-1);
+      if (lastMsg && lastMsg.role === "user" && Array.isArray(lastMsg.content)) {
+        lastMsg.content.push({
+          type: "text",
+          text: "(Note from jig: You are repeating the same tool calls with unchanged results. Step back and change your approach rather than retrying the same command.)",
+        });
+      }
+    } else if (sameSteps >= SAME_STEPS || pingPong3) {
       opts.count?.("loop");
       return result("loop", step);
     }

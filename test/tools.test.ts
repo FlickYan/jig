@@ -15,8 +15,10 @@ import { checkInput, MAX_OUTPUT_CHARS, parseToolList, selectTools, TOOLS, trunca
 import { readTool } from "../src/tools/read.ts";
 import { countLines, decodeUTF8, FileVersions, hiddenTest, readRegularFile, usesCRLF } from "../src/tools/util.ts";
 import { overview } from "../src/overview.ts";
+import { Permissions } from "../src/permissions.ts";
+import { withoutHeredocs } from "../src/tools/shell.ts";
 import { writeTool } from "../src/tools/write.ts";
-import { checkLimits } from "../src/tools/write-check.ts";
+import { checkLimits, tomlError } from "../src/tools/write-check.ts";
 import { removeTempDirs, tempDir } from "./temp-dirs.ts";
 
 let ctx: ToolContext;
@@ -1514,5 +1516,53 @@ describe("scientific data previews and OS signal diagnostics (M34)", () => {
     const tgzOut = await read("bundle.tar.gz");
     assert.match(tgzOut, /\[Gzip binary file: bundle\.tar\.gz\]/);
     assert.match(tgzOut, /tar -tzf/);
+  });
+
+  it("validates .toml files under --check-writes and preserves compiled deny + withoutHeredocs semantics (M40)", async () => {
+    const validToml = [
+      'title = "demo"',
+      'desc = """hello ""quoted"""""',
+      "dates = [2026-01-01 12:00:00Z, 2026-01-02]",
+      "",
+      "[project]",
+      'name = "jig"',
+      'deps = [',
+      '  "a",',
+      '  "b", # comment',
+      "]",
+      "",
+      "[[tool.mypy.overrides]]",
+      'module = ["scipy.*"]',
+      "ignore_missing_imports = true",
+      "",
+      "[[tool.mypy.overrides]]",
+      'module = ["sklearn.*"]',
+      "ignore_missing_imports = true",
+    ].join("\n");
+    assert.equal(tomlError(validToml), undefined);
+
+    assert.match(tomlError('[project\nname = "x"\n')!, /line 1:.*unclosed table header/);
+    assert.match(tomlError('name = "unclosed\n')!, /line 1:.*unclosed basic string/);
+    assert.match(tomlError("just_a_key_without_eq\n")!, /line 1:.*expected '=' after key/);
+    assert.match(tomlError("key =\n")!, /line 1:.*missing value/);
+    assert.match(tomlError("[a]\nx = 1\nx = 2\n")!, /line 3:.*duplicate key "x"/);
+    assert.match(tomlError("[a]\nx = 1\n[a]\ny = 2\n")!, /line 3:.*duplicate table \[a\]/);
+    assert.match(tomlError('arr = [\n  "ok"\n')!, /line 1:.*unclosed '\['/);
+
+    const badWrite = await writeTool.run({ path: "pyproject.toml", content: '[project]\nname = "ok"\nname = "dup"\n' }, { ...ctx, checkWrites: true });
+    assert.match(badWrite, /TOML syntax check[\s\S]*duplicate key "name"/);
+    const goodWrite = await writeTool.run({ path: "pyproject.toml", content: `${validToml}\n` }, { ...ctx, checkWrites: true });
+    assert.doesNotMatch(goodWrite, /syntax check.*failed/i);
+
+    // Pre-compiled Permissions.denies across compound shell commands + quoted arguments
+    const perms = new Permissions("auto", cwd, { deny: ["rm -rf", "git push --force", "curl"] });
+    assert.equal(perms.denies("echo ok && 'git' \"push\" --force"), "git push --force");
+    assert.equal(perms.denies("VAR=1 rm -rf /tmp/x"), "rm -rf");
+    assert.equal(perms.denies("echo ok && git status && npm test"), undefined);
+
+    // withoutHeredocs O(1) fast path vs real heredoc stripping
+    const plain = "echo hello\necho world\n";
+    assert.equal(withoutHeredocs(plain), plain);
+    assert.equal(withoutHeredocs("cat <<'EOF'\nrm -rf /\nEOF\necho done"), "cat <<'EOF'\necho done");
   });
 });

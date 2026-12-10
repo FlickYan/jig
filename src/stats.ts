@@ -102,7 +102,9 @@ export type Mechanism =
   | "inputs.suppressed"
   // M35: --max-cost hard stop fired, and unexpected mid-session prompt cache drop (without compaction).
   | "costLimit"
-  | "cache.break";
+  | "cache.break"
+  // M40: one-shot self-correction nudge injected before hard-stopping a repeating tool loop.
+  | "loop.nudged";
 
 /**
  * Totals for a session in a JSON file (--stats), for scripts and evaluation harnesses: model calls,

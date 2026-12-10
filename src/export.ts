@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import type { ChatCompletionFunctionTool, ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { WRAP_UP } from "./agent.ts";
 import { toChatMessages } from "./openai.ts";
-import { redactSecrets } from "./secrets.ts";
+import { mightContainSecret, redactSecrets } from "./secrets.ts";
 import { answerOpenToolCalls } from "./session.ts";
 
 type MessageParam = Anthropic.Beta.BetaMessageParam;
@@ -101,17 +101,47 @@ function hasToolCalls(message: MessageParam): boolean {
   return typeof message.content !== "string" && message.content.some((block) => block.type === "tool_use");
 }
 
-/** Every string in a value, redacted (strings, not the JSON text, so escapes can't be cut in half). --events' too. */
+/**
+ * Every string in a value, redacted (strings, not the JSON text, so escapes can't be cut in half).
+ * Uses copy-on-write structural sharing so clean values (~99.9% of events/messages) incur zero
+ * intermediate object or array allocations.
+ */
 export function redact<T>(value: T): { value: T; count: number } {
   let count = 0;
   const walk = (item: unknown): unknown => {
     if (typeof item === "string") {
+      if (!mightContainSecret(item)) return item;
       const result = redactSecrets(item);
+      if (result.count === 0) return item;
       count += result.count;
       return result.text;
     }
-    if (Array.isArray(item)) return item.map(walk);
-    if (item && typeof item === "object") return Object.fromEntries(Object.entries(item).map(([key, inner]) => [key, walk(inner)]));
+    if (Array.isArray(item)) {
+      let copy: unknown[] | undefined;
+      for (let i = 0; i < item.length; i++) {
+        const orig = item[i];
+        const next = walk(orig);
+        if (next !== orig) {
+          if (!copy) copy = item.slice();
+          copy[i] = next;
+        }
+      }
+      return copy ?? item;
+    }
+    if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      let copy: Record<string, unknown> | undefined;
+      for (const key in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        const orig = obj[key];
+        const next = walk(orig);
+        if (next !== orig) {
+          if (!copy) copy = { ...obj };
+          copy[key] = next;
+        }
+      }
+      return copy ?? item;
+    }
     return item;
   };
   return { value: walk(value) as T, count };

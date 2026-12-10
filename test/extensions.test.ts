@@ -409,6 +409,94 @@ describe("MCP", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("discovers MCP resources, exposes read_resource, and auto-reconnects read-only calls on transient transport drops (M40)", async () => {
+    let initCount = 0;
+    let dropNextRead = true;
+    const server = createServer(async (req, res) => {
+      if (req.method === "DELETE") {
+        res.writeHead(200).end();
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method: string; params?: Record<string, unknown> };
+      if (body.id === undefined) {
+        res.writeHead(202).end();
+        return;
+      }
+      let result: unknown;
+      if (body.method === "initialize") {
+        initCount++;
+        result = {
+          protocolVersion: (body.params?.protocolVersion as string) ?? "2025-03-26",
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: "docs-mcp", version: "1.0.0" },
+        };
+      } else if (body.method === "tools/list") {
+        result = {
+          tools: [
+            {
+              name: "search",
+              description: "Search docs.",
+              inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+              annotations: { readOnlyHint: true },
+            },
+          ],
+        };
+      } else if (body.method === "resources/list") {
+        result = {
+          resources: [
+            { uri: "docs://guide/start", name: "Getting Started", description: "Quickstart", mimeType: "text/markdown" },
+            { uri: "docs://schema/v1", name: "Schema", mimeType: "application/json" },
+          ],
+        };
+      } else if (body.method === "resources/read") {
+        if (dropNextRead) {
+          dropNextRead = false;
+          // Simulate a restarted HTTP MCP server rejecting the stale session with 404
+          res.writeHead(404, { "content-type": "text/plain" }).end("Session not found");
+          return;
+        }
+        const uri = String((body.params as { uri: string }).uri);
+        result = { contents: [{ uri, text: `CONTENT:${uri}`, mimeType: "text/plain" }] };
+      } else if (body.method === "tools/call") {
+        const params = body.params as { name: string; arguments: Record<string, unknown> };
+        result = { content: [{ type: "text", text: `found:${params.arguments.q}` }] };
+      } else {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "unknown" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const connected = await connect({ docs: { url: `http://127.0.0.1:${port}/mcp` } });
+      assert.deepEqual(connected.errors, []);
+      assert.deepEqual(connected.status, ['MCP server "docs": 2 tools, 2 resources']);
+      assert.equal(connected.resources.length, 2);
+      assert.equal(connected.resources[0].uri, "docs://guide/start");
+
+      const reader = find(connected, "mcp__docs__read_resource");
+      assert.equal(reader.kind, "read");
+      assert.match(reader.definition.description ?? "", /docs:\/\/guide\/start/);
+      // First read hits simulated HTTP 404 session loss -> transparently resets, re-initializes, and succeeds
+      assert.equal(await reader.run({ uri: "docs://guide/start" }, context()), "CONTENT:docs://guide/start");
+      assert.equal(initCount, 2, "reconnected once after transient 404 transport error");
+
+      // tools filter controls whether synthetic read_resource is exposed
+      const onlySearch = await connect({ docs: { url: `http://127.0.0.1:${port}/mcp`, tools: ["search"] } });
+      assert.deepEqual(onlySearch.tools.map((t) => t.definition.name), ["mcp__docs__search"]);
+      assert.deepEqual(onlySearch.errors, []);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
 
 describe("permissions for MCP tools", () => {
@@ -707,6 +795,40 @@ describe("subagents", () => {
     const answer2 = await tool.run({ description: "scan again", prompt: "List more." }, context());
     assert.equal(answer2, "(The subagent stopped early: cost_limit.)");
     assert.equal(seen.length, 1);
+  });
+
+  it("honors optional per-call max_steps clamped to setup.maxSteps (M40)", async () => {
+    const seen: MessageParam[][] = [];
+    const model = fakeModel(
+      [
+        reply([toolUse("s1", "glob", { pattern: "*" })]),
+        reply([toolUse("s2", "glob", { pattern: "*.ts" })]),
+        reply([toolUse("s3", "glob", { pattern: "*.md" })]),
+      ],
+      seen,
+    );
+    const answer = await subagentTool(setup(model, 10)).run(
+      { description: "quick check", prompt: "Look quickly.", max_steps: 2 },
+      context(),
+    );
+    assert.equal(answer, "SUMMARY: so far, so good.\n\n(The subagent stopped early: max_steps.)");
+    assert.equal(seen.length, 3, "2 research steps + 1 summarize call");
+
+    // max_steps above setup.maxSteps is clamped to setup.maxSteps
+    const seen2: MessageParam[][] = [];
+    const model2 = fakeModel(
+      [
+        reply([toolUse("c1", "glob", { pattern: "*" })]),
+        reply([toolUse("c2", "glob", { pattern: "*" })]),
+      ],
+      seen2,
+    );
+    const clamped = await subagentTool(setup(model2, 1)).run(
+      { description: "clamped check", prompt: "Look.", max_steps: 50 },
+      context(),
+    );
+    assert.equal(clamped, "SUMMARY: so far, so good.\n\n(The subagent stopped early: max_steps.)");
+    assert.equal(seen2.length, 2, "clamped to setup.maxSteps=1 + 1 summarize call");
   });
 });
 
