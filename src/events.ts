@@ -401,21 +401,20 @@ export class Lines {
   }
 
   /**
-   * Emits a final flush notice even if `process.stderr` still holds an unsent JS stream backlog when
-   * `flush()` ran synchronously (e.g. a long reply streamed over a small macOS pipe before SIGTERM):
-   * an imminent `process.exit()` discards buffered Writable stream chunks, so fall back to direct
-   * `writeSync(2, ...)` when stderr has pending buffered bytes.
+   * Emits a final flush notice synchronously to fd 2 whenever stderr is non-TTY (pipes/files under
+   * `--events -`): `flush()` blocks synchronously on `Atomics.wait()` with no event-loop turns, so
+   * queuing onto `process.stderr` can be discarded by an imminent `process.exit()` when earlier
+   * streamed output is still buffered in Node's Writable stream (especially on macOS's 16 KiB pipe).
    */
   private emitExitNotice(text: string): void {
-    const useDirectStderr = this.io === system && this.fd === 1 && !context().silent;
-    if (!useDirectStderr || process.stderr.writableLength === 0) {
+    const directPipeStderr = this.io === system && this.fd === 1 && !context().silent && !process.stderr.isTTY;
+    if (!directPipeStderr) {
       notice(text);
-      if (!useDirectStderr || process.stderr.writableLength === 0) return;
-    } else {
-      context().told?.(text);
+      return;
     }
+    context().told?.(text);
     let remaining: Uint8Array = Buffer.from(`\n${text}\n`);
-    const deadline = this.io.now() + 500;
+    const deadline = this.io.now() + 2_000;
     while (remaining.length > 0) {
       try {
         const n = writeSync(2, remaining);
